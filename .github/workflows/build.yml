@@ -1,0 +1,77 @@
+name: Build Plugins
+
+concurrency:
+  group: "build"
+  cancel-in-progress: true
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    paths-ignore:
+      - '*.md'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          path: "src"
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
+
+      - name: Setup Android SDK
+        run: |
+          SDK_DIR="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          echo "Using Android SDK at: $SDK_DIR"
+          yes | "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Build plugins
+        env:
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          cd "$GITHUB_WORKSPACE/src"
+          chmod +x gradlew
+          ./gradlew make makePluginsJson
+
+      - name: Checkout or initialize builds branch
+        run: |
+          cd "$GITHUB_WORKSPACE"
+          git clone --depth 1 "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" builds_repo
+          cd builds_repo
+          if git ls-remote --exit-code --heads origin builds >/dev/null 2>&1; then
+            git fetch --depth 1 origin builds:refs/remotes/origin/builds
+            git checkout -B builds origin/builds
+            rm -f *.cs3 plugins.json repo.json
+          else
+            git checkout --orphan builds
+            git rm -rf . >/dev/null 2>&1 || true
+          fi
+
+      - name: Copy artifacts and push builds branch
+        run: |
+          cp "$GITHUB_WORKSPACE"/src/*/build/*.cs3 "$GITHUB_WORKSPACE/builds_repo/"
+          cp "$GITHUB_WORKSPACE/src/build/plugins.json" "$GITHUB_WORKSPACE/builds_repo/"
+          cp "$GITHUB_WORKSPACE/src/repo.json" "$GITHUB_WORKSPACE/builds_repo/"
+          cd "$GITHUB_WORKSPACE/builds_repo"
+          git config user.email "actions@github.com"
+          git config user.name "GitHub Actions"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "No changes to publish."
+            exit 0
+          fi
+          git commit -m "Build ${{ github.sha }}"
+          git push --force origin builds
