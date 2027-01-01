@@ -70,7 +70,7 @@ class AlqanimeProvider : MainAPI() {
         .trim()
 
     private fun Element.poster(): String? {
-        val img = selectFirst("img") ?: return null
+        val img: Element = select("img").firstOrNull() ?: return null
         return listOf("data-src", "data-lazy-src", "srcset", "src")
             .firstNotNullOfOrNull { attr ->
                 img.attr(attr).takeIf { it.isNotBlank() }
