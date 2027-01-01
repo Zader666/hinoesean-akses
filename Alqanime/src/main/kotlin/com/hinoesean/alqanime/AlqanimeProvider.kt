@@ -10,12 +10,12 @@ import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.TvType
 import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.mainPageOf
-import com.lagradost.cloudstream3.newTvSeriesLoadResponse
 import com.lagradost.cloudstream3.newAnimeSearchResponse
 import com.lagradost.cloudstream3.newEpisode
 import com.lagradost.cloudstream3.newHomePageResponse
 import com.lagradost.cloudstream3.newMovieLoadResponse
 import com.lagradost.cloudstream3.newMovieSearchResponse
+import com.lagradost.cloudstream3.newTvSeriesLoadResponse
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.getQualityFromName
@@ -29,9 +29,12 @@ import java.net.URLEncoder
 /**
  * Alqanime (alqanime.net) — WordPress anime batch site, Indonesian subtitles.
  * No streaming embed: each title page lists per-episode download links
- * (AceFile / MediaFire / PixelDrain / MiteDrive / Google Drive) grouped by
- * resolution. PixelDrain links resolve to a direct file URL; the other hosts
- * go through CloudStream's built-in extractors.
+ * (AceFile / MediaFire / PixelDrain / GoFile) grouped by resolution in
+ * `.soraddl` blocks. PixelDrain links resolve to a direct file URL; the
+ * other hosts go through CloudStream's built-in extractors.
+ *
+ * Home/search cards are `article.bs > .bsx > a.tip` with the clean title in
+ * `.ntitle`, type in `.typez` and the poster as the card image.
  */
 class AlqanimeProvider : MainAPI() {
     override var mainUrl = "https://alqanime.net"
@@ -42,13 +45,16 @@ class AlqanimeProvider : MainAPI() {
     override val hasQuickSearch = true
     override val supportedTypes = setOf(TvType.Anime, TvType.TvSeries, TvType.Movie)
 
-    override val mainPage = mainPageOf(
-        "home" to "Beranda",
-        "latest" to "Rilisan Terbaru",
-    )
+    override val mainPage = mainPageOf("home" to "Beranda")
 
     private val ua =
         "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+
+    private val navSlugs = setOf(
+        "cara-download-di-alqanime", "faq", "daftar-anime", "genre", "genres",
+        "ongoing", "season", "jadwal-rilis", "batch", "movie", "tv", "ona",
+        "wp-admin", "wp-login.php", "feed", "comments",
+    )
 
     private suspend fun fetch(url: String): Document {
         val res = app.get(url, headers = mapOf("User-Agent" to ua, "Referer" to "$mainUrl/"))
@@ -69,31 +75,28 @@ class AlqanimeProvider : MainAPI() {
         .replace(Regex("(?i)\\s*Episode\\s*\\(?\\d+.*$"), "")
         .trim()
 
-    private fun Element.poster(): String? {
-        val img: Element = select("img").firstOrNull() ?: return null
-        return listOf("data-src", "data-lazy-src", "srcset", "src")
-            .firstNotNullOfOrNull { attr ->
-                img.attr(attr).takeIf { it.isNotBlank() }
-                    ?.substringBefore(" ")?.takeIf { it.startsWith("http") }
-            }
-    }
-
-    private fun cardFrom(anchor: Element): SearchResponse? {
+    private fun cardFrom(article: Element): SearchResponse? {
+        val anchor: Element = article.select(".bsx a.tip").firstOrNull()
+            ?: article.select("a[href]").firstOrNull() ?: return null
         val href = resolveUrl(anchor.attr("href"))
         if (!href.startsWith(mainUrl)) return null
-        val path = href.removePrefix(mainUrl).trim('/')
-        if (path.isEmpty() || path.contains('/')) return null
-        if (path in setOf("wp-admin", "wp-login.php", "feed", "comments")) return null
-        val titleAttr = anchor.attr("title").ifBlank {
-            anchor.select("img").firstOrNull()?.attr("alt").orEmpty()
-        }
-        val title = cleanTitle(titleAttr.ifBlank { anchor.text() })
+        val slug = href.removePrefix(mainUrl).trim('/')
+        if (slug.isEmpty() || slug.contains('/') || slug in navSlugs) return null
+        val title = cleanTitle(
+            anchor.select(".ntitle").firstOrNull()?.text()?.trim().orEmpty()
+                .ifBlank { anchor.attr("title") }
+        )
         if (title.length < 2) return null
-        val poster = anchor.poster()
-            ?: anchor.parent()?.poster()
-            ?: anchor.parent()?.parent()?.poster()
-        val isMovie = titleAttr.contains("Movie", true) ||
-            anchor.text().contains("Movie", true)
+        val img: Element? = anchor.select("img").firstOrNull()
+        val poster = img?.let {
+            listOf("src", "data-src", "data-lazy-src")
+                .firstNotNullOfOrNull { attr ->
+                    it.attr(attr).takeIf { v -> v.startsWith("http") }
+                }
+        }
+        val type = anchor.select(".typez").firstOrNull()?.text()?.trim().orEmpty()
+        val isMovie = type.contains("Movie", true) ||
+            anchor.attr("title").contains(" Movie", true)
         return if (isMovie) {
             newMovieSearchResponse(title, href, TvType.Movie) { posterUrl = poster }
         } else {
@@ -103,56 +106,34 @@ class AlqanimeProvider : MainAPI() {
 
     private fun cardsIn(root: Element): List<SearchResponse> {
         val seen = mutableSetOf<String>()
-        return root.select("a[href]").mapNotNull { cardFrom(it) }
+        return root.select("article.bs").mapNotNull { cardFrom(it) }
             .filter { seen.add(it.url) }
     }
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        if (request.data == "latest") {
-            val url = if (page <= 1) "$mainUrl/" else "$mainUrl/page/$page/"
-            val doc = fetch(url)
-            val cards = cardsIn(doc.body())
-            return newHomePageResponse(
-                if (cards.isEmpty()) emptyList()
-                else listOf(HomePageList("Rilisan Terbaru", cards)),
-                hasNext = doc.select("a.next, .pagination a:contains(Next)").firstOrNull() != null,
-            )
-        }
         if (page > 1) return newHomePageResponse(emptyList(), hasNext = false)
         val doc = fetch("$mainUrl/")
         val sectionNames = listOf(
-            "Lagi Hangat", "Rilisan Terbaru", "Selesai Tayang", "Film Layar Lebar",
+            "Lagi Hangat Saat ini", "Rilisan Terbaru", "Selesai Tayang", "Film Layar Lebar",
         )
-        val lists = mutableListOf<HomePageList>()
-        val headings: List<Element> = doc.select("h1, h2, h3")
-        for (heading in headings) {
-            val headingText = heading.text().trim()
-            val name = sectionNames.firstOrNull { headingText.contains(it, true) }
-                ?: continue
-            if (lists.any { it.name == name }) continue
-            // Collect cards between this heading and the next section heading.
-            val container = heading.parent() ?: continue
-            var cards = cardsIn(container)
-            if (cards.size < 3) {
-                // Walk following siblings until the next known heading.
-                val collected = mutableListOf<SearchResponse>()
-                var node = heading.nextElementSibling()
-                var guard = 0
-                while (node != null && guard++ < 40) {
-                    if (node.tagName() in setOf("h1", "h2", "h3") &&
-                        sectionNames.any { node.text().contains(it, true) }
-                    ) break
-                    collected += cardsIn(node)
-                    node = node.nextElementSibling()
-                }
-                if (collected.isNotEmpty()) cards = collected
+        // Walk headings and cards in document order; cards belong to the
+        // most recent known section heading.
+        val bySection = linkedMapOf<String, MutableList<SearchResponse>>()
+        var current: String? = null
+        for (element in doc.select("h3, article.bs")) {
+            if (element.tagName() == "h3") {
+                val text = element.text().trim()
+                current = sectionNames.firstOrNull { text.equals(it, true) }
+                continue
             }
-            val unique = cards.distinctBy { it.url }.take(30)
-            if (unique.isNotEmpty()) lists.add(HomePageList(name, unique))
+            val section = current ?: continue
+            val card = cardFrom(element) ?: continue
+            val list = bySection.getOrPut(section) { mutableListOf() }
+            if (list.none { it.url == card.url }) list.add(card)
         }
-        if (lists.isEmpty()) {
-            val cards = cardsIn(doc.body())
-            if (cards.isNotEmpty()) lists.add(HomePageList("Rilisan Terbaru", cards))
+        val lists = sectionNames.mapNotNull { name ->
+            val cards = bySection[name].orEmpty().take(30)
+            if (cards.isEmpty()) null else HomePageList(name, cards)
         }
         return newHomePageResponse(lists, hasNext = false)
     }
@@ -166,32 +147,35 @@ class AlqanimeProvider : MainAPI() {
 
     override suspend fun quickSearch(query: String): List<SearchResponse> = search(query)
 
+    /** Episode blocks: `.soraddl` with an `Episode NN` heading (or Batch). */
+    private fun episodeBlocks(doc: Document): List<Pair<Int?, Element>> =
+        doc.select(".soraddl").map { block ->
+            val heading = block.select(".sorattl h3, h3").firstOrNull()?.text().orEmpty()
+            val ep = Regex("(?i)episode\\s*0*(\\d+)").find(heading)
+                ?.groupValues?.get(1)?.toIntOrNull()
+            ep to block
+        }
+
     override suspend fun load(url: String): LoadResponse? {
         val doc = fetch(url)
         val rawTitle = doc.select("h1").firstOrNull()?.text()?.trim().orEmpty()
         if (rawTitle.isEmpty()) return null
         val title = cleanTitle(rawTitle)
-        val poster: String? = doc.select("meta[property=og:image]").firstOrNull()?.attr("content")
-            ?: doc.select("article img, .thumb img, .poster img").firstOrNull()?.let { img ->
-                resolveUrl(img.attr("src").ifBlank { img.attr("data-src") })
-                    .takeIf { it.isNotBlank() }
-            }
-        val plot: String? = doc.select("p").map { it.text().trim() }
-            .firstOrNull { it.length > 80 && !it.contains("Download episode", true) }
-        val year = Regex("Dirilis:\\s*(\\d{4})").find(doc.text())
-            ?.groupValues?.get(1)?.toIntOrNull()
-        val tags: List<String> = doc.select("a[href*=/genre/]").map { it.text().trim() }
+        val poster: String? = doc.select(".thumb img").firstOrNull()?.attr("src")
+            ?.takeIf { it.startsWith("http") }
+            ?: doc.select("meta[property=og:image]").firstOrNull()?.attr("content")
+        val plot: String? = doc.select(".entry-content p")
+            .map { it.text().trim() }.filter { it.isNotEmpty() }
+            .joinToString("\n\n").takeIf { it.isNotBlank() }
+        val tags: List<String> = doc.select(".genxed a").map { it.text().trim() }
             .filter { it.isNotEmpty() }.distinct()
+        val year = Regex("(\\d{4})").find(
+            doc.select(".spe").text()
+        )?.groupValues?.get(1)?.toIntOrNull()
 
-        // Episodes: headings like "Episode 10" / "Episode 01" / "Batch".
-        val episodeNumbers = sortedSetOf<Int>()
-        doc.select("h2, h3, h4").forEach { heading ->
-            Regex("(?i)episode\\s*0*(\\d+)").find(heading.text())
-                ?.groupValues?.get(1)?.toIntOrNull()?.let { episodeNumbers.add(it) }
-        }
-        val isMovie = rawTitle.contains("Movie", true) ||
-            Regex("Tipe:\\s*Movie", RegexOption.IGNORE_CASE).containsMatchIn(doc.text()) ||
-            episodeNumbers.isEmpty()
+        val episodeNumbers = episodeBlocks(doc).mapNotNull { it.first }.distinct().sorted()
+        val isMovie = episodeNumbers.isEmpty() ||
+            Regex("Tipe:\\s*Movie", RegexOption.IGNORE_CASE).containsMatchIn(doc.text())
 
         return if (isMovie) {
             newMovieLoadResponse(title, url, TvType.Movie, "$url|0") {
@@ -228,29 +212,22 @@ class AlqanimeProvider : MainAPI() {
         var found = false
         val seen = mutableSetOf<String>()
 
-        // Walk headings; links under "Episode NN" belong to that episode,
-        // links under "Batch" are skipped for series (archives, not streams).
-        var currentEpisode: Int? = null
-        var inBatch = false
-        val elements = doc.select("h2, h3, h4, a[href]")
-        for (element in elements) {
-            if (element.tagName() in setOf("h2", "h3", "h4")) {
-                val text = element.text()
-                inBatch = text.contains("batch", true)
-                currentEpisode = Regex("(?i)episode\\s*0*(\\d+)").find(text)
-                    ?.groupValues?.get(1)?.toIntOrNull()
-                continue
+        for ((blockEpisode, block) in episodeBlocks(doc)) {
+            // Series: only the chosen episode; Batch blocks (no number) are
+            // archives and skipped. Movie: every block.
+            if (episode != 0 && blockEpisode != episode) continue
+            for (row in block.select("table tr")) {
+                val quality = getQualityFromName(
+                    row.select(".res").firstOrNull()?.text().orEmpty()
+                )
+                for (anchor in row.select(".slink a[href]")) {
+                    val href = resolveUrl(anchor.attr("href"))
+                    if (!href.startsWith("http") || href.startsWith(mainUrl)) continue
+                    if (!seen.add(href)) continue
+                    val label = anchor.text().trim().ifBlank { "Link" }
+                    found = emitHostLink(href, label, quality, subtitleCallback, callback) || found
+                }
             }
-            val href = resolveUrl(element.attr("href"))
-            if (!href.startsWith("http") || href.startsWith(mainUrl)) continue
-            if (episode != 0 && (inBatch || currentEpisode != episode)) continue
-            if (!seen.add(href)) continue
-            val label = element.text().trim().ifBlank { "Link" }
-            val rowText = element.parent()?.parent()?.text().orEmpty()
-            val quality = getQualityFromName(
-                Regex("(360|480|720|1080)p").find(rowText)?.value ?: label
-            )
-            found = emitHostLink(href, label, quality, subtitleCallback, callback) || found
         }
         return found
     }
@@ -268,7 +245,7 @@ class AlqanimeProvider : MainAPI() {
             callback(
                 newExtractorLink(
                     source = "Alqanime",
-                    name = "PixelDrain $label",
+                    name = "PixelDrain",
                     url = "https://pixeldrain.com/api/file/$id?download",
                     type = ExtractorLinkType.VIDEO,
                 ) {
@@ -299,7 +276,7 @@ class AlqanimeProvider : MainAPI() {
             )
             return true
         }
-        // Everything else (MediaFire, AceFile, MiteDrive, Google Drive, ...)
+        // Everything else (MediaFire, AceFile, GoFile, ...)
         // goes through CloudStream's built-in extractors.
         return try {
             loadExtractor(href, "$mainUrl/", subtitleCallback, callback)
