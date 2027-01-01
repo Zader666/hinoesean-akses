@@ -383,6 +383,15 @@ class MovieBoxProvider : MainAPI() {
         emittedUrls.clear()
         var found = false
 
+        // 0) Legacy h5-api route (proven 2026-12-10): per-dub subjectIds,
+        //    streamSignType=0, X-Vip-Restrict, region headers, no auth.
+        val legacy = try {
+            fetchLegacyPlay(payload)
+        } catch (_: Exception) {
+            null
+        }
+        if (legacy != null) found = emitStreams(legacy, "MovieBox", callback) || found
+
         // 1) Web mirrors over raw TLS (header values OkHttp cannot send),
         //    resolving the subject's detailPath on the mirror first.
         val mirror = try {
@@ -578,6 +587,50 @@ class MovieBoxProvider : MainAPI() {
             if (emitted) break
         }
         return emitted
+    }
+
+    private suspend fun fetchLegacyPlay(payload: PlayPayload): PlayData? {
+        ensureWebToken()
+        val detailUrl = "https://h5-api.aoneroom.com/wefeed-h5api-bff/detail" +
+            "?detailPath=${URLEncoder.encode(payload.detailPath, "UTF-8")}"
+        val detail = try {
+            tryParseJson<Envelope<DetailData>>(
+                app.get(detailUrl, headers = webHeaders()).text
+            )?.data
+        } catch (_: Exception) {
+            null
+        }
+        val dubIds = detail?.subject?.dubs.orEmpty()
+            .mapNotNull { it.subjectId?.takeIf { id -> id.isNotBlank() } }
+            .ifEmpty { listOf(payload.subjectId) }
+        for (dubId in dubIds) {
+            for (variant in payload.variants()) {
+                val spaReferer = "https://123movienow.cc/spa/videoPlayPage/movies/" +
+                    "${payload.detailPath}?id=$dubId&type=/movie/detail" +
+                    "&detailSe=${variant.se}&detailEp=${variant.ep}&lang=en"
+                val headers = mapOf(
+                    "Accept" to "application/json",
+                    "User-Agent" to webUa,
+                    "X-Client-Info" to """{"timezone":"Asia/Jakarta"}""",
+                    "X-Vip-Restrict" to "0",
+                    "X-Forwarded-For" to "1.1.1.1",
+                    "CF-Connecting-IP" to "1.1.1.1",
+                    "X-Real-IP" to "1.1.1.1",
+                    "Referer" to spaReferer,
+                )
+                val url = "https://h5-api.aoneroom.com/wefeed-h5api-bff/subject/play" +
+                    "?subjectId=$dubId&se=${variant.se}&ep=${variant.ep}" +
+                    "&detailPath=${URLEncoder.encode(payload.detailPath, "UTF-8")}" +
+                    "&streamSignType=0"
+                val data = try {
+                    tryParseJson<Envelope<PlayData>>(app.get(url, headers = headers).text)?.data
+                } catch (_: Exception) {
+                    null
+                }
+                if (hasRealStreams(data)) return data
+            }
+        }
+        return null
     }
 
     private suspend fun fetchWebPlay(payload: PlayPayload): PlayData? {
