@@ -369,6 +369,10 @@ class MovieBoxProvider : MainAPI() {
 
     // ------------------------------------------------------------- playback
 
+    /** Movies are addressed as se/ep 0/0 by the web API but 1/1 by mobile. */
+    private fun PlayPayload.variants(): List<PlayPayload> =
+        if (ep == 0) listOf(copy(se = 0, ep = 0), copy(se = 1, ep = 1)) else listOf(this)
+
     override suspend fun loadLinks(
         data: String,
         isCasting: Boolean,
@@ -535,11 +539,12 @@ class MovieBoxProvider : MainAPI() {
         callback: (com.lagradost.cloudstream3.utils.ExtractorLink) -> Unit,
     ): Boolean {
         ensureGuestToken()
-        val resolutions = if (payload.ep == 0) listOf(480) else listOf(1080, 720, 480)
+        val resolutions = listOf(1080, 720, 480, 360)
         var emitted = false
         for (resolution in resolutions) {
             for (page in 1..5) {
-                val path = "resource/v2?subjectId=${payload.subjectId}&page=$page" +
+                val path = "resource/v2?subjectId=${payload.subjectId}" +
+                    "&se=${payload.se}&ep=${payload.ep}&page=$page" +
                     "&perPage=20&resolution=$resolution&all=0&pagerMode=0"
                 val url = "https://api3.aoneroom.com/wefeed-mobile-bff/subject-api/$path"
                 val data = try {
@@ -577,6 +582,14 @@ class MovieBoxProvider : MainAPI() {
 
     private suspend fun fetchWebPlay(payload: PlayPayload): PlayData? {
         ensureWebToken()
+        for (variant in payload.variants()) {
+            val data = fetchWebPlayVariant(variant)
+            if (data != null) return data
+        }
+        return null
+    }
+
+    private suspend fun fetchWebPlayVariant(payload: PlayPayload): PlayData? {
         val url = "$h5Base/subject/play?subjectId=${payload.subjectId}" +
             "&detailPath=${URLEncoder.encode(payload.detailPath, "UTF-8")}" +
             "&se=${payload.se}&ep=${payload.ep}"
@@ -670,9 +683,10 @@ class MovieBoxProvider : MainAPI() {
     private suspend fun fetchMobilePlay(payload: PlayPayload): PlayData? {
         ensureGuestToken()
         val regions = listOf("ID" to "Asia/Jakarta", "IN" to "Asia/Calcutta")
+        for (variant in payload.variants())
         for ((region, timezone) in regions) {
             val url = "https://api3.aoneroom.com/wefeed-mobile-bff/subject-api/play-info/v2" +
-                "?subjectId=${payload.subjectId}&se=${payload.se}&ep=${payload.ep}"
+                "?subjectId=${variant.subjectId}&se=${variant.se}&ep=${variant.ep}"
             try {
                 val res = app.get(url, headers = mobileHeaders(url, region, timezone))
                 val data = tryParseJson<Envelope<PlayData>>(res.text)?.data
@@ -715,6 +729,14 @@ class MovieBoxProvider : MainAPI() {
     }
 
     private fun fetchMirrorPlay(payload: PlayPayload): PlayData? {
+        for (variant in payload.variants()) {
+            val data = fetchMirrorPlayVariant(variant)
+            if (data != null) return data
+        }
+        return null
+    }
+
+    private fun fetchMirrorPlayVariant(payload: PlayPayload): PlayData? {
         for (site in mirrorSitesResolved()) {
             try {
                 // The subject may live under a different detailPath on this mirror.
@@ -767,7 +789,7 @@ class MovieBoxProvider : MainAPI() {
         }
         val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
         factory.createSocket(host, 443).use { socket ->
-            socket.soTimeout = 20_000
+            socket.soTimeout = 8_000
             socket.getOutputStream().apply {
                 write(request.toByteArray(Charsets.ISO_8859_1))
                 flush()
