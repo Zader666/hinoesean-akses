@@ -74,7 +74,7 @@ class MovieBoxProvider : MainAPI() {
     private val webUa =
         "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
     private val playUa =
-        "com.community.oneroom/50020134 (Linux; U; Android 14; en_IN; Pixel 8; Build/UD1A.230803.041; Cronet/145.0.7582.0)"
+        "com.community.oneroom/50020133 (Linux; U; Android 14; en_IN; Pixel 8; Build/UD1A.230803.041; Cronet/145.0.7582.0)"
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
     private val h5Base get() = "https://h5-api.aoneroom.com/wefeed-h5api-bff"
     private val hostName get() = "movibox.net"
@@ -512,6 +512,38 @@ class MovieBoxProvider : MainAPI() {
             )
             emitted = true
         }
+        // The real CDN path can hide base64-encoded inside signCookie while
+        // url points at a short dummy clip; emit it as DASH/HLS too.
+        (data.streams.orEmpty() + data.hls.orEmpty() + data.dash.orEmpty()).forEach { stream ->
+            val cookie = stream.signCookie ?: return@forEach
+            val encoded = Regex("[A-Za-z0-9+/=_-]{40,}").findAll(cookie)
+                .map { it.value }.maxByOrNull { it.length } ?: return@forEach
+            val decoded = try {
+                String(Base64.decode(encoded, Base64.DEFAULT or Base64.URL_SAFE), Charsets.UTF_8)
+            } catch (_: Exception) {
+                return@forEach
+            }
+            if (!decoded.startsWith("http")) return@forEach
+            val base = if (decoded.endsWith("/")) decoded else "$decoded/"
+            listOf("index.mpd" to ExtractorLinkType.DASH, "index.m3u8" to ExtractorLinkType.M3U8)
+                .forEach { (file, type) ->
+                    val hiddenUrl = base + file
+                    if (emittedUrls.add(hiddenUrl)) {
+                        callback(
+                            newExtractorLink(
+                                source = source,
+                                name = "$source ${if (type == ExtractorLinkType.DASH) "DASH" else "HLS"}",
+                                url = hiddenUrl,
+                                type = type,
+                            ) {
+                                referer = "$mainUrl/"
+                                headers = headersFor(stream)
+                            }
+                        )
+                        emitted = true
+                    }
+                }
+        }
         data.hls.orEmpty().filter { isRealStream(it) && emittedUrls.add(it.url!!) }.forEach { stream ->
             callback(
                 newExtractorLink(
@@ -697,9 +729,9 @@ class MovieBoxProvider : MainAPI() {
 
     private fun mobileHeaders(url: String, region: String, timezone: String): Map<String, String> {
         val timestamp = System.currentTimeMillis()
-        val info = """{"package_name":"com.community.oneroom","version_name":"4.0.04.1112.03","version_code":50020134,"os":"android","os_version":"14","device_id":"$deviceId","install_store":"official","gaid":"1b2212c1-dadf-43c3-a0c8-bd6ce48ae22d","brand":"Google","model":"Pixel 8","system_language":"en","net":"NETWORK_WIFI","region":"$region","timezone":"$timezone","sp_code":"21403"}"""
+        val info = """{"package_name":"com.community.oneroom","version_name":"4.0.03.1028.03","version_code":50020133,"os":"android","os_version":"14","device_id":"$deviceId","install_store":"official","gaid":"1b2212c1-dadf-43c3-a0c8-bd6ce48ae22d","brand":"Google","model":"Pixel 8","system_language":"en","net":"NETWORK_WIFI","region":"$region","timezone":"$timezone","sp_code":"21403"}"""
         val headers = mutableMapOf(
-            "User-Agent" to "com.community.oneroom/50020134 (Linux; U; Android 14; en_IN; Pixel 8; Build/UD1A.230803.041; Cronet/145.0.7582.0)",
+            "User-Agent" to "com.community.oneroom/50020133 (Linux; U; Android 14; en_IN; Pixel 8; Build/UD1A.230803.041; Cronet/145.0.7582.0)",
             "Accept" to "application/json",
             "Content-Type" to "application/json",
             "x-client-token" to clientToken(timestamp),
