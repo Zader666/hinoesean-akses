@@ -103,6 +103,8 @@ data class StreamItem(
     @JsonProperty("duration") val duration: Int? = null,
     @JsonProperty("codecName") val codecName: String? = null,
     @JsonProperty("vipLocked") val vipLocked: Boolean? = false,
+    @JsonProperty("signCookie") val signCookie: String? = null,
+    @JsonProperty("signHeaderKey") val signHeaderKey: String? = null,
 )
 
 data class PlayData(
@@ -128,4 +130,15 @@ data class PlayPayload(
     @JsonProperty("detailPath") val detailPath: String,
     @JsonProperty("se") val se: Int = 0,
     @JsonProperty("ep") val ep: Int = 0,
+)
+
+data class ResourceFile(
+    @JsonProperty("resourceLink") val resourceLink: String? = null,
+    @JsonProperty("resolution") val resolution: String? = null,
+    @JsonProperty("se") val se: Int? = null,
+    @JsonProperty("ep") val ep: Int? = null,
+)
+
+data class ResourceData(
+    @JsonProperty("list") val list: List<ResourceFile>? = emptyList(),
 )
