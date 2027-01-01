@@ -1,10 +1,10 @@
 [
     {
         "iconUrl": "https://h5-static.aoneroom.com/oneroomStatic/public/pwa/pwa1-512x512.png",
-        "fileHash": "sha256-311179def547cda9a2a5108dda3aa97e2afbf1f93865a8f234e0d6923ef4a463",
+        "fileHash": "sha256-6d8198fbac876adaf27c51d352afd95840d9518e1a87ffec710f949cf7bc1724",
         "apiVersion": 1,
         "repositoryUrl": "https://github.com/Zader666/hinoesean-akses",
-        "fileSize": 75422,
+        "fileSize": 78059,
         "status": 1,
         "language": "en",
         "authors": [
@@ -16,10 +16,32 @@
             "Anime",
             "AsianDrama"
         ],
-        "version": 8,
+        "version": 9,
         "internalName": "MovieBox",
         "description": "MovieBox - Film, Series, Anime, dan Drama Asia (filter dewasa/Midnight)",
         "url": "https://raw.githubusercontent.com/Zader666/hinoesean-akses/builds/MovieBox.cs3",
         "name": "MovieBox"
+    },
+    {
+        "iconUrl": "https://oploverz.xin/favicon.png",
+        "fileHash": "sha256-c97129b36e1a7f75e4e37f649a80451636deb3179e0168b3a9911f3f88131986",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/Zader666/hinoesean-akses",
+        "fileSize": 19100,
+        "status": 1,
+        "language": "id",
+        "authors": [
+            "HinoeSean"
+        ],
+        "tvTypes": [
+            "Anime",
+            "TvSeries",
+            "Movie"
+        ],
+        "version": 1,
+        "internalName": "Oploverz",
+        "description": "Oploverz - Anime, Donghua, dan Live Action Sub Indo",
+        "url": "https://raw.githubusercontent.com/Zader666/hinoesean-akses/builds/Oploverz.cs3",
+        "name": "Oploverz"
     }
 ]
