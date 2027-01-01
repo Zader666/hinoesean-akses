@@ -421,6 +421,16 @@ class MovieBoxProvider : MainAPI() {
             found = resourceFound || found
         }
 
+        // 3b) Detector/resource-position endpoints (movie failover).
+        run {
+            val detectorFound = try {
+                emitDetectorStreams(payload, callback)
+            } catch (_: Exception) {
+                false
+            }
+            found = detectorFound || found
+        }
+
         // 4) Plain web play endpoint.
         if (!found) {
             val web = try {
@@ -663,6 +673,65 @@ class MovieBoxProvider : MainAPI() {
             }
         }
         return null
+    }
+
+    private suspend fun emitDetectorStreams(
+        payload: PlayPayload,
+        callback: (com.lagradost.cloudstream3.utils.ExtractorLink) -> Unit,
+    ): Boolean {
+        ensureGuestToken()
+        var emitted = false
+        val paths = mutableListOf<String>()
+        for (variant in payload.variants()) {
+            paths.add("get?subjectId=${variant.subjectId}")
+            paths.add(
+                "resource-position/v2?subjectId=${variant.subjectId}" +
+                    "&se=${variant.se}&ep=${variant.ep}&resolution=1080"
+            )
+            paths.add(
+                "resource-position/v2?subjectId=${variant.subjectId}" +
+                    "&se=${variant.se}&ep=${variant.ep}&resolution=720"
+            )
+        }
+        for (path in paths) {
+            val url = "https://api3.aoneroom.com/wefeed-mobile-bff/subject-api/$path"
+            val text = try {
+                app.get(url, headers = mobileHeaders(url, "IN", "Asia/Calcutta")).text
+            } catch (_: Exception) {
+                continue
+            }
+            val urls = Regex("""https?://[^"\s]+""").findAll(text)
+                .map { it.value.replace("\\u0026", "&").replace("\\/", "/") }
+                .filter { candidate ->
+                    (candidate.contains(".mp4", true) ||
+                        candidate.contains(".m3u8", true) ||
+                        candidate.contains(".mpd", true)) &&
+                        !candidate.contains("macdn.aoneroom.com/other/", true) &&
+                        !candidate.contains("/preview/", true)
+                }
+                .distinct()
+            for (streamUrl in urls) {
+                if (!emittedUrls.add(streamUrl)) continue
+                val type = when {
+                    streamUrl.contains(".mpd", true) -> ExtractorLinkType.DASH
+                    streamUrl.contains(".m3u8", true) -> ExtractorLinkType.M3U8
+                    else -> ExtractorLinkType.VIDEO
+                }
+                callback(
+                    newExtractorLink(
+                        source = "MovieBox",
+                        name = "MovieBox",
+                        url = streamUrl,
+                        type = type,
+                    ) {
+                        headers = mapOf("User-Agent" to playUa)
+                    }
+                )
+                emitted = true
+            }
+            if (emitted) break
+        }
+        return emitted
     }
 
     private suspend fun fetchWebPlay(payload: PlayPayload): PlayData? {
