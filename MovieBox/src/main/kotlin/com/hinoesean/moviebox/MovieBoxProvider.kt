@@ -73,6 +73,8 @@ class MovieBoxProvider : MainAPI() {
 
     private val webUa =
         "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+    private val playUa =
+        "com.community.oneroom/50020134 (Linux; U; Android 14; en_IN; Pixel 8; Build/UD1A.230803.041; Cronet/145.0.7582.0)"
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
     private val h5Base get() = "$mainUrl/wefeed-h5api-bff"
     private val hostName get() = URI(mainUrl).host ?: "moviebox26.com"
@@ -240,7 +242,12 @@ class MovieBoxProvider : MainAPI() {
                 )?.data
                 val lists = data?.operatingList.orEmpty().mapNotNull { section ->
                     val title = section.title?.trim().orEmpty()
-                    if (title.isEmpty() || title.contains("midnight", ignoreCase = true)) {
+                    val lowerTitle = title.lowercase()
+                    val blockedSection = listOf(
+                        "midnight", "crimson temptations", "vivamax", "tbonx",
+                        "cinepop", "porn", "temptation",
+                    ).any { lowerTitle.contains(it) }
+                    if (title.isEmpty() || blockedSection) {
                         return@mapNotNull null
                     }
                     if (adultTextRegex.containsMatchIn(title)) return@mapNotNull null
@@ -371,25 +378,35 @@ class MovieBoxProvider : MainAPI() {
         val payload = tryParseJson<PlayPayload>(data) ?: return false
         var found = false
 
-        // 1) Signed mobile subject-api.
-        val mobile = try {
-            fetchMobilePlay(payload)
+        // 1) Web mirrors over raw TLS (header values OkHttp cannot send),
+        //    resolving the subject's detailPath on the mirror first.
+        val mirror = try {
+            fetchMirrorPlay(payload)
         } catch (_: Exception) {
             null
         }
-        if (mobile != null) found = emitStreams(mobile, "MovieBox", callback) || found
+        if (mirror != null) found = emitStreams(mirror, "MovieBox", callback) || found
 
-        // 2) Web mirrors over raw TLS (header values OkHttp cannot send).
+        // 2) Signed mobile subject-api.
         if (!found) {
-            val mirror = try {
-                fetchMirrorPlay(payload)
+            val mobile = try {
+                fetchMobilePlay(payload)
             } catch (_: Exception) {
                 null
             }
-            if (mirror != null) found = emitStreams(mirror, "MovieBox", callback) || found
+            if (mobile != null) found = emitStreams(mobile, "MovieBox", callback) || found
         }
 
-        // 3) Plain web play endpoint.
+        // 3) Download-style resource files from the mobile API.
+        if (!found) {
+            found = try {
+                emitResourceFiles(payload, callback)
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        // 4) Plain web play endpoint.
         if (!found) {
             val web = try {
                 fetchWebPlay(payload)
@@ -441,10 +458,17 @@ class MovieBoxProvider : MainAPI() {
         callback: (com.lagradost.cloudstream3.utils.ExtractorLink) -> Unit,
     ): Boolean {
         var emitted = false
-        val headers = mapOf(
-            "User-Agent" to webUa,
-            "Referer" to "$mainUrl/",
-        )
+        fun headersFor(stream: StreamItem): Map<String, String> {
+            val headers = mutableMapOf(
+                "User-Agent" to playUa,
+                "Referer" to "$mainUrl/",
+            )
+            val cookie = stream.signCookie?.takeIf { it.isNotBlank() }
+            if (cookie != null) {
+                headers[stream.signHeaderKey?.takeIf { it.isNotBlank() } ?: "Cookie"] = cookie
+            }
+            return headers
+        }
         data.streams.orEmpty().filter { isRealStream(it) }.forEach { stream ->
             val label = stream.resolutions?.takeIf { it.isNotBlank() } ?: "Auto"
             callback(
@@ -456,7 +480,7 @@ class MovieBoxProvider : MainAPI() {
                 ) {
                     referer = "$mainUrl/"
                     quality = getQualityFromName(label)
-                    this.headers = headers
+                    this.headers = headersFor(stream)
                 }
             )
             emitted = true
@@ -470,7 +494,7 @@ class MovieBoxProvider : MainAPI() {
                     type = ExtractorLinkType.M3U8,
                 ) {
                     referer = "$mainUrl/"
-                    this.headers = headers
+                    this.headers = headersFor(stream)
                 }
             )
             emitted = true
@@ -484,10 +508,55 @@ class MovieBoxProvider : MainAPI() {
                     type = ExtractorLinkType.DASH,
                 ) {
                     referer = "$mainUrl/"
-                    this.headers = headers
+                    this.headers = headersFor(stream)
                 }
             )
             emitted = true
+        }
+        return emitted
+    }
+
+    private suspend fun emitResourceFiles(
+        payload: PlayPayload,
+        callback: (com.lagradost.cloudstream3.utils.ExtractorLink) -> Unit,
+    ): Boolean {
+        ensureGuestToken()
+        val resolutions = if (payload.ep == 0) listOf(480) else listOf(1080, 720, 480)
+        var emitted = false
+        for (resolution in resolutions) {
+            for (page in 1..5) {
+                val path = "resource/v2?subjectId=${payload.subjectId}&page=$page" +
+                    "&perPage=20&resolution=$resolution&all=0&pagerMode=0"
+                val url = "https://api3.aoneroom.com/wefeed-mobile-bff/subject-api/$path"
+                val data = try {
+                    val res = app.get(url, headers = mobileHeaders(url, "IN", "Asia/Calcutta"))
+                    tryParseJson<Envelope<ResourceData>>(res.text)?.data
+                } catch (_: Exception) {
+                    null
+                } ?: break
+                val files = data.list.orEmpty().filter { file ->
+                    !file.resourceLink.isNullOrBlank() &&
+                        (payload.ep == 0 || (file.se == payload.se && file.ep == payload.ep))
+                }
+                if (files.isEmpty()) break
+                files.forEach { file ->
+                    val label = file.resolution?.takeIf { it.isNotBlank() } ?: "${resolution}p"
+                    callback(
+                        newExtractorLink(
+                            source = "MovieBox",
+                            name = "MovieBox $label",
+                            url = file.resourceLink!!,
+                            type = ExtractorLinkType.VIDEO,
+                        ) {
+                            quality = getQualityFromName(label)
+                            headers = mapOf("User-Agent" to playUa)
+                        }
+                    )
+                    emitted = true
+                }
+                if (emitted) break
+            }
+            if (emitted) break
         }
         return emitted
     }
@@ -610,14 +679,46 @@ class MovieBoxProvider : MainAPI() {
         "https://h5-api.aoneroom.com",
     )
 
-    private fun fetchMirrorPlay(payload: PlayPayload): PlayData? {
-        val path = "/wefeed-h5api-bff/subject/play?subjectId=${payload.subjectId}" +
-            "&detailPath=${URLEncoder.encode(payload.detailPath, "UTF-8")}" +
-            "&se=${payload.se}&ep=${payload.ep}" +
-            "&streamSignType=1&supportCodecs%5Bhevc%5D=1&supportCodecs%5Bh264%5D=1"
-        for (site in mirrorSites) {
+    @Volatile private var playerSite: String? = null
+
+    private fun mirrorSitesResolved(): List<String> {
+        if (playerSite == null) {
             try {
-                val referer = "$site/spa/videoPlayPage/movies/${payload.detailPath}" +
+                val body = rawHttpsGet(
+                    "https://h5-api.aoneroom.com",
+                    "/wefeed-h5api-bff/media-player/get-domain?host=moviebox.ph",
+                    "https://h5-api.aoneroom.com/",
+                )
+                val domain = body?.let { tryParseJson<Envelope<String>>(it)?.data }
+                    ?.trimEnd('/')
+                if (!domain.isNullOrBlank() && domain.startsWith("https://")) {
+                    playerSite = domain
+                }
+            } catch (_: Exception) {
+            }
+        }
+        return (listOfNotNull(playerSite) + mirrorSites).distinct()
+    }
+
+    private fun fetchMirrorPlay(payload: PlayPayload): PlayData? {
+        for (site in mirrorSitesResolved()) {
+            try {
+                // The subject may live under a different detailPath on this mirror.
+                var detailPath = payload.detailPath
+                val detailBody = rawHttpsGet(
+                    site,
+                    "/wefeed-h5api-bff/detail?subjectId=${payload.subjectId}",
+                    "$site/",
+                )
+                val resolved = detailBody
+                    ?.let { tryParseJson<Envelope<DetailData>>(it)?.data?.subject?.detailPath }
+                if (!resolved.isNullOrBlank()) detailPath = resolved
+
+                val path = "/wefeed-h5api-bff/subject/play?subjectId=${payload.subjectId}" +
+                    "&se=${payload.se}&ep=${payload.ep}" +
+                    "&detailPath=${URLEncoder.encode(detailPath, "UTF-8")}" +
+                    "&streamSignType=1&supportCodecs%5Bhevc%5D=1&supportCodecs%5Bh264%5D=1"
+                val referer = "$site/spa/videoPlayPage/movies/$detailPath" +
                     "?id=${payload.subjectId}&type=/movie/detail" +
                     "&detailSe=${payload.se}&detailEp=${payload.ep}&lang=en"
                 val body = rawHttpsGet(site, path, referer) ?: continue
