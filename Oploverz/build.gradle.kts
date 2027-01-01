@@ -1,7 +1,7 @@
 version = 1
 
 cloudstream {
-    description = "Oploverz - Anime, Donghua, dan Live Action Sub Indo (filter dewasa)"
+    description = "Oploverz - Anime, Donghua, dan Live Action Sub Indo"
     authors = listOf("HinoeSean")
     status = 1
     tvTypes = listOf(
