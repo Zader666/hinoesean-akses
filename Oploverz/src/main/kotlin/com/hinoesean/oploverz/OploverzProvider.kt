@@ -254,7 +254,7 @@ class OploverzProvider : MainAPI() {
         var found = false
         val seen = mutableSetOf<String>()
 
-        fun emit(link: String, label: String, referer: String) {
+        suspend fun emit(link: String, label: String, referer: String) {
             if (!seen.add(link)) return
             callback(
                 newExtractorLink(
@@ -275,9 +275,10 @@ class OploverzProvider : MainAPI() {
         }
 
         // Direct media files.
-        Regex("""https?://[^\s"'\\<>]+\.(?:mp4|m3u8)(?:\?[^\s"'\\<>]*)?""")
-            .findAll(text)
-            .forEach { emit(it.value, name, data) }
+        for (match in Regex("""https?://[^\s"'\\<>]+\.(?:mp4|m3u8)(?:\?[^\s"'\\<>]*)?""")
+            .findAll(text)) {
+            emit(match.value, name, data)
+        }
 
         // Blogger embeds: the embed page carries googlevideo stream URLs.
         // CloudStream's built-in extractor does not open these, so do it here.
@@ -296,7 +297,7 @@ class OploverzProvider : MainAPI() {
                     .replace("\\/", "/")
                     .replace("&quot;", "\"")
                     .replace("&amp;", "&")
-                Regex("""https://[^\s"']*googlevideo\.com/videoplayback[^\s"']*""")
+                val links = Regex("""https://[^\s"']*googlevideo\.com/videoplayback[^\s"']*""")
                     .findAll(decoded)
                     .map { it.value }
                     .distinct()
@@ -306,7 +307,8 @@ class OploverzProvider : MainAPI() {
                             ?.groupValues?.get(1)
                         itag == null || itag in setOf("18", "22", "37", "59", "78")
                     }
-                    .forEach { emit(it, "$name Blogger", "https://www.blogger.com/") }
+                    .toList()
+                for (link in links) emit(link, "$name Blogger", "https://www.blogger.com/")
             } catch (_: Exception) {
             }
         }
