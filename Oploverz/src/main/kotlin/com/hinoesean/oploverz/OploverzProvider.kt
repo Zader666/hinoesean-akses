@@ -40,7 +40,9 @@ class OploverzProvider : MainAPI() {
     override val supportedTypes = setOf(TvType.Anime, TvType.TvSeries, TvType.Movie)
 
     override val mainPage = mainPageOf(
-        "home" to "Rilis Terbaru",
+        "trending" to "Sedang Trending",
+        "latest" to "Rilis Terbaru",
+        "added" to "Tayangan Baru Ditambahkan",
         "list" to "Daftar Judul",
     )
 
@@ -63,66 +65,114 @@ class OploverzProvider : MainAPI() {
         }
     }
 
-    override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        if (page > 1) return newHomePageResponse(emptyList(), hasNext = false)
-        return if (request.data == "list") {
-            val doc = fetchDoc("$mainUrl/series")
-            val cards = doc.select("a[href^=/series/], a[href^=/movie/]")
-                .mapNotNull { a ->
-                    val href = a.attr("href")
-                    if (href.contains("/episode/") || href.count { it == '/' } != 2) {
-                        return@mapNotNull null
-                    }
-                    card(a.text(), href, null)
-                }
-                .distinctBy { it.url }
-                .take(60)
-            newHomePageResponse(
-                if (cards.isEmpty()) emptyList() else listOf(HomePageList(request.name, cards)),
-                hasNext = false,
-            )
-        } else {
-            val doc = fetchDoc(mainUrl)
-            val seen = mutableSetOf<String>()
-            val cards = doc.select("a[href^=/series/], a[href^=/movie/]")
-                .mapNotNull { a ->
-                    val href = a.attr("href")
-                    if (href.contains("/episode/") || href.count { it == '/' } != 2) {
-                        return@mapNotNull null
-                    }
-                    if (!seen.add(href)) return@mapNotNull null
-                    val img = a.selectFirst("img")
-                    val title = img?.attr("alt")?.removePrefix("Poster ")?.trim()
-                        ?.takeIf { it.isNotEmpty() }
-                        ?: a.selectFirst("p")?.text()?.trim().orEmpty()
-                    val poster = img?.attr("src")?.takeIf { it.startsWith("http") }
-                    card(title, href, poster)
-                }
-                .take(40)
-            newHomePageResponse(
-                if (cards.isEmpty()) emptyList() else listOf(HomePageList(request.name, cards)),
-                hasNext = false,
-            )
+    /** Cards from one home section (between its heading and the next). */
+    private fun sectionCards(doc: Document, heading: String): List<SearchResponse> {
+        val head = doc.select("h2").firstOrNull { it.text().trim() == heading }
+            ?: return emptyList()
+        var section = head.parent()
+        while (section != null && section.select("a[href^=/series/], a[href^=/movie/]").isEmpty()) {
+            section = section.parent()
         }
-    }
-
-    override suspend fun search(query: String): List<SearchResponse> {
-        val q = query.trim()
-        if (q.isEmpty()) return emptyList()
-        // The site search is client-side over the full alphabetical index.
-        val doc = fetchDoc("$mainUrl/series")
-        return doc.select("a[href^=/series/], a[href^=/movie/]")
+        // Walk up until the container holds cards but not the next heading.
+        while (section != null) {
+            val headings = section.select("h2").map { it.text().trim() }
+            if (headings.size > 1) break
+            val parent = section.parent() ?: break
+            if (parent.select("h2").size > 1) break
+            section = parent
+        }
+        val root = section ?: return emptyList()
+        val seen = mutableSetOf<String>()
+        return root.select("a[href^=/series/], a[href^=/movie/]")
             .mapNotNull { a ->
                 val href = a.attr("href")
                 if (href.contains("/episode/") || href.count { it == '/' } != 2) {
                     return@mapNotNull null
                 }
-                val title = a.text().trim()
-                if (!title.contains(q, ignoreCase = true)) return@mapNotNull null
-                card(title, href, null)
+                if (!seen.add(href)) return@mapNotNull null
+                val img = a.selectFirst("img")
+                val title = img?.attr("alt")?.removePrefix("Poster ")?.trim()
+                    ?.takeIf { it.isNotEmpty() }
+                    ?: a.selectFirst("p")?.text()?.trim().orEmpty()
+                val poster = img?.attr("src")?.takeIf { it.startsWith("http") }
+                card(title, href, poster)
             }
-            .distinctBy { it.url }
             .take(40)
+    }
+
+    /**
+     * Full title index from the SvelteKit devalue payload of /series.
+     * Each title object carries slug/title/poster; values may be indices
+     * into the payload array, so resolve them.
+     */
+    private suspend fun titleIndex(): List<Triple<String, String, String?>> {
+        val text = try {
+            app.get(
+                "$mainUrl/series/__data.json",
+                headers = mapOf("User-Agent" to ua, "Referer" to "$mainUrl/series"),
+            ).text
+        } catch (_: Exception) {
+            return emptyList()
+        }
+        val root = try {
+            com.fasterxml.jackson.databind.ObjectMapper().readTree(text)
+        } catch (_: Exception) {
+            return emptyList()
+        }
+        val nodes = root.path("nodes")
+        var array: com.fasterxml.jackson.databind.JsonNode? = null
+        for (node in nodes) {
+            val data = node.path("data")
+            if (data.isArray && data.size() > 1000) array = data
+        }
+        val arr = array ?: return emptyList()
+        fun resolve(node: com.fasterxml.jackson.databind.JsonNode?): String? {
+            if (node == null) return null
+            if (node.isTextual) return node.asText()
+            if (node.isNumber) {
+                val target = arr.get(node.asInt()) ?: return null
+                return if (target.isTextual) target.asText() else null
+            }
+            return null
+        }
+        val out = mutableListOf<Triple<String, String, String?>>()
+        val seen = mutableSetOf<String>()
+        for (item in arr) {
+            if (!item.isObject || !item.has("slug") || !item.has("title")) continue
+            val slug = resolve(item.get("slug")) ?: continue
+            val title = resolve(item.get("title"))?.trim().orEmpty()
+            if (title.isEmpty() || !seen.add(slug)) continue
+            val poster = resolve(item.get("poster"))?.takeIf { it.startsWith("http") }
+            val type = resolve(item.get("releaseType")).orEmpty()
+            val href = if (type.equals("Movie", true)) "/movie/$slug" else "/series/$slug"
+            out.add(Triple(title, href, poster))
+        }
+        return out
+    }
+
+    override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
+        if (page > 1) return newHomePageResponse(emptyList(), hasNext = false)
+        val cards = if (request.data == "list") {
+            titleIndex().take(60).mapNotNull { (title, href, poster) ->
+                card(title, href, poster)
+            }
+        } else {
+            val doc = fetchDoc(mainUrl)
+            sectionCards(doc, request.name)
+        }
+        return newHomePageResponse(
+            if (cards.isEmpty()) emptyList() else listOf(HomePageList(request.name, cards)),
+            hasNext = false,
+        )
+    }
+
+    override suspend fun search(query: String): List<SearchResponse> {
+        val q = query.trim()
+        if (q.isEmpty()) return emptyList()
+        return titleIndex()
+            .filter { it.first.contains(q, ignoreCase = true) }
+            .take(40)
+            .mapNotNull { (title, href, poster) -> card(title, href, poster) }
     }
 
     override suspend fun quickSearch(query: String): List<SearchResponse> = search(query)
@@ -204,33 +254,90 @@ class OploverzProvider : MainAPI() {
         var found = false
         val seen = mutableSetOf<String>()
 
+        fun emit(link: String, label: String, referer: String) {
+            if (!seen.add(link)) return
+            callback(
+                newExtractorLink(
+                    source = name,
+                    name = label,
+                    url = link,
+                    type = if (link.contains(".m3u8")) {
+                        ExtractorLinkType.M3U8
+                    } else {
+                        ExtractorLinkType.VIDEO
+                    },
+                ) {
+                    this.referer = referer
+                    headers = mapOf("User-Agent" to ua)
+                }
+            )
+            found = true
+        }
+
         // Direct media files.
         Regex("""https?://[^\s"'\\<>]+\.(?:mp4|m3u8)(?:\?[^\s"'\\<>]*)?""")
             .findAll(text)
-            .map { it.value }
-            .filter { seen.add(it) }
-            .forEach { link ->
-                callback(
-                    newExtractorLink(
-                        source = name,
-                        name = name,
-                        url = link,
-                        type = if (link.contains(".m3u8")) {
-                            ExtractorLinkType.M3U8
-                        } else {
-                            ExtractorLinkType.VIDEO
-                        },
-                    ) { referer = data }
-                )
-                found = true
-            }
+            .forEach { emit(it.value, name, data) }
 
-        // Known embed/file hosts go through CloudStream's extractors.
-        val hostRegex = Regex(
-            """https?://(?:www\.)?(?:blogger\.com/video\.g\?token=[A-Za-z0-9_\-]+|filedon\.co/(?:view|embed|e)/[A-Za-z0-9]+|doodstream\.com/e/[A-Za-z0-9]+|filemoon\.[a-z]+/e/[A-Za-z0-9]+|mp4upload\.com/embed-[A-Za-z0-9]+\.html|streamtape\.com/e/[A-Za-z0-9]+|vidhide[a-z]*\.[a-z]+/(?:v|embed)/[A-Za-z0-9]+|filelions\.[a-z]+/(?:v|embed)/[A-Za-z0-9]+)"""
+        // Blogger embeds: the embed page carries googlevideo stream URLs.
+        // CloudStream's built-in extractor does not open these, so do it here.
+        val bloggerRegex = Regex(
+            """https?://(?:www\.)?blogger\.com/video\.g\?token=[A-Za-z0-9_\-]+"""
         )
-        val embeds = hostRegex.findAll(text).map { it.value }.distinct().toList()
-        for (embed in embeds) {
+        for (embed in bloggerRegex.findAll(text).map { it.value }.distinct()) {
+            try {
+                val embedPage = app.get(
+                    embed,
+                    headers = mapOf("User-Agent" to ua, "Referer" to data),
+                ).text
+                val decoded = embedPage
+                    .replace("\\u003d", "=")
+                    .replace("\\u0026", "&")
+                    .replace("\\/", "/")
+                    .replace("&quot;", "\"")
+                    .replace("&amp;", "&")
+                Regex("""https://[^\s"']*googlevideo\.com/videoplayback[^\s"']*""")
+                    .findAll(decoded)
+                    .map { it.value }
+                    .distinct()
+                    // itag 18 = 360p mp4, 22 = 720p mp4; skip 3gp/audio-only.
+                    .filter { link ->
+                        val itag = Regex("""[?&]itag=(\d+)""").find(link)
+                            ?.groupValues?.get(1)
+                        itag == null || itag in setOf("18", "22", "37", "59", "78")
+                    }
+                    .forEach { emit(it, "$name Blogger", "https://www.blogger.com/") }
+            } catch (_: Exception) {
+            }
+        }
+
+        // Filedon: the view page props carry the storage path + bucket URL.
+        val filedonRegex = Regex("""https?://filedon\.co/(?:view|embed|e)/[A-Za-z0-9]+""")
+        for (embed in filedonRegex.findAll(text).map { it.value }.distinct()) {
+            try {
+                val viewPage = app.get(
+                    embed,
+                    headers = mapOf("User-Agent" to ua, "Referer" to data),
+                ).text.replace("\\/", "/").replace("&quot;", "\"")
+                val path = Regex(""""path":"([^"]+\.(?:mp4|mkv|webm))"""")
+                    .find(viewPage)?.groupValues?.get(1)
+                val bucket = Regex(""""s3_url":"(https://[^"]+)"""")
+                    .find(viewPage)?.groupValues?.get(1)
+                if (path != null && bucket != null) {
+                    val encoded = path.split("/").joinToString("/") {
+                        java.net.URLEncoder.encode(it, "UTF-8").replace("+", "%20")
+                    }
+                    emit("$bucket/$encoded", "$name Filedon", embed)
+                }
+            } catch (_: Exception) {
+            }
+        }
+
+        // Other known embed/file hosts go through CloudStream's extractors.
+        val hostRegex = Regex(
+            """https?://(?:www\.)?(?:doodstream\.com/e/[A-Za-z0-9]+|filemoon\.[a-z]+/e/[A-Za-z0-9]+|mp4upload\.com/embed-[A-Za-z0-9]+\.html|streamtape\.com/e/[A-Za-z0-9]+|vidhide[a-z]*\.[a-z]+/(?:v|embed)/[A-Za-z0-9]+|filelions\.[a-z]+/(?:v|embed)/[A-Za-z0-9]+)"""
+        )
+        for (embed in hostRegex.findAll(text).map { it.value }.distinct()) {
             try {
                 if (loadExtractor(embed, data, subtitleCallback, callback)) found = true
             } catch (_: Exception) {
