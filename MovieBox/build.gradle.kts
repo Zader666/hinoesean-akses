@@ -1,4 +1,4 @@
-version = 8
+version = 9
 
 cloudstream {
     description = "MovieBox - Film, Series, Anime, dan Drama Asia (filter dewasa/Midnight)"
