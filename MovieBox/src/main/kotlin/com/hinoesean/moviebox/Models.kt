@@ -35,6 +35,13 @@ data class Subject(
     @JsonProperty("hasResource") val hasResource: Boolean? = true,
     @JsonProperty("trailer") val trailer: Trailer? = null,
     @JsonProperty("isPornographic") val isPornographic: Boolean? = false,
+    @JsonProperty("dubs") val dubs: List<Dub>? = emptyList(),
+)
+
+data class Dub(
+    @JsonProperty("subjectId") val subjectId: String? = null,
+    @JsonProperty("lanName") val lanName: String? = null,
+    @JsonProperty("detailPath") val detailPath: String? = null,
 )
 
 data class OperatingSection(
