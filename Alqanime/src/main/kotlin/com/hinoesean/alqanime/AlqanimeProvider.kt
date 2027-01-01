@@ -55,6 +55,14 @@ class AlqanimeProvider : MainAPI() {
         return Jsoup.parse(res.text, url)
     }
 
+    private fun resolveUrl(raw: String): String = when {
+        raw.startsWith("http") -> raw
+        raw.startsWith("//") -> "https:$raw"
+        raw.startsWith("/") -> mainUrl + raw
+        raw.isBlank() -> ""
+        else -> "$mainUrl/$raw"
+    }
+
     private fun cleanTitle(raw: String): String = raw
         .replace(Regex("(?i)\\s*Sub Indo.*$"), "")
         .replace(Regex("(?i)\\s*Batch.*$"), "")
@@ -71,7 +79,7 @@ class AlqanimeProvider : MainAPI() {
     }
 
     private fun cardFrom(anchor: Element): SearchResponse? {
-        val href = anchor.absUrl("href").ifBlank { anchor.attr("href") }
+        val href = resolveUrl(anchor.attr("href"))
         if (!href.startsWith(mainUrl)) return null
         val path = href.removePrefix(mainUrl).trim('/')
         if (path.isEmpty() || path.contains('/')) return null
@@ -164,8 +172,9 @@ class AlqanimeProvider : MainAPI() {
         if (rawTitle.isEmpty()) return null
         val title = cleanTitle(rawTitle)
         val poster: String? = doc.selectFirst("meta[property=og:image]")?.attr("content")
-            ?: doc.selectFirst("article img, .thumb img, .poster img")?.let {
-                it.absUrl("src").ifBlank { it.attr("data-src") }
+            ?: doc.selectFirst("article img, .thumb img, .poster img")?.let { img ->
+                resolveUrl(img.attr("src").ifBlank { img.attr("data-src") })
+                    .takeIf { it.isNotBlank() }
             }
         val plot: String? = doc.select("p").map { it.text().trim() }
             .firstOrNull { it.length > 80 && !it.contains("Download episode", true) }
@@ -232,7 +241,7 @@ class AlqanimeProvider : MainAPI() {
                     ?.groupValues?.get(1)?.toIntOrNull()
                 continue
             }
-            val href = element.absUrl("href").ifBlank { element.attr("href") }
+            val href = resolveUrl(element.attr("href"))
             if (!href.startsWith("http") || href.startsWith(mainUrl)) continue
             if (episode != 0 && (inBatch || currentEpisode != episode)) continue
             if (!seen.add(href)) continue
