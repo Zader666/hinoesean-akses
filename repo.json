@@ -1,0 +1,8 @@
+{
+  "name": "HinoeSean Akses",
+  "description": "Repository ekstensi CloudStream 3 oleh HinoeSean",
+  "manifestVersion": 1,
+  "pluginLists": [
+    "https://raw.githubusercontent.com/Zader666/hinoesean-akses/builds/plugins.json"
+  ]
+}
