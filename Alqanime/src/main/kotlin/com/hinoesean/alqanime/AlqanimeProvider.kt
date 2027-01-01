@@ -163,15 +163,15 @@ class AlqanimeProvider : MainAPI() {
         val rawTitle = doc.selectFirst("h1")?.text()?.trim().orEmpty()
         if (rawTitle.isEmpty()) return null
         val title = cleanTitle(rawTitle)
-        val poster = doc.selectFirst("meta[property=og:image]")?.attr("content")
+        val poster: String? = doc.selectFirst("meta[property=og:image]")?.attr("content")
             ?: doc.selectFirst("article img, .thumb img, .poster img")?.let {
                 it.absUrl("src").ifBlank { it.attr("data-src") }
             }
-        val plot = doc.select("p").map { it.text().trim() }
+        val plot: String? = doc.select("p").map { it.text().trim() }
             .firstOrNull { it.length > 80 && !it.contains("Download episode", true) }
         val year = Regex("Dirilis:\\s*(\\d{4})").find(doc.text())
             ?.groupValues?.get(1)?.toIntOrNull()
-        val tags = doc.select("a[href*=/genre/]").map { it.text().trim() }
+        val tags: List<String> = doc.select("a[href*=/genre/]").map { it.text().trim() }
             .filter { it.isNotEmpty() }.distinct()
 
         // Episodes: headings like "Episode 10" / "Episode 01" / "Batch".
