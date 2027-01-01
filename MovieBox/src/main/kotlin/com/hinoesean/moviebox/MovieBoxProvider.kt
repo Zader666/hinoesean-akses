@@ -471,7 +471,7 @@ class MovieBoxProvider : MainAPI() {
         if (blankRes && duration in 1..120) return false
         if (stream.url.contains("/preview/", ignoreCase = true)) return false
         if (stream.url.contains("macdn.aoneroom.com/other/", ignoreCase = true)) return false
-        if (duration in 1..300) return false
+        if (duration in 1..900) return false
         return true
     }
 
