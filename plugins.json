@@ -1,5 +1,27 @@
 [
     {
+        "iconUrl": "https://alqanime.net/favicon.ico",
+        "fileHash": "sha256-3baab699d5e9a19dc55cd4f8af0941ef81c9194da6a8cdd0558ef1dac0e79f42",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/Zader666/hinoesean-akses",
+        "fileSize": 20022,
+        "status": 1,
+        "language": "id",
+        "authors": [
+            "HinoeSean"
+        ],
+        "tvTypes": [
+            "Anime",
+            "TvSeries",
+            "Movie"
+        ],
+        "version": 1,
+        "internalName": "Alqanime",
+        "description": "Alqanime - Anime Batch Sub Indo",
+        "url": "https://raw.githubusercontent.com/Zader666/hinoesean-akses/builds/Alqanime.cs3",
+        "name": "Alqanime"
+    },
+    {
         "iconUrl": "https://h5-static.aoneroom.com/oneroomStatic/public/pwa/pwa1-512x512.png",
         "fileHash": "sha256-f7807fd3af6529e1802eb0d0e2aab7407a01d10555afec461145d981fa3e7324",
         "apiVersion": 1,
@@ -21,27 +43,5 @@
         "description": "MovieBox - Film, Series, Anime, dan Drama Asia (filter dewasa/Midnight)",
         "url": "https://raw.githubusercontent.com/Zader666/hinoesean-akses/builds/MovieBox.cs3",
         "name": "MovieBox"
-    },
-    {
-        "iconUrl": "https://oploverz.xin/favicon.png",
-        "fileHash": "sha256-f8384c3ed16367569d3bd05d46b8f414086f690fe3ad5410d9e6e92179a0e716",
-        "apiVersion": 1,
-        "repositoryUrl": "https://github.com/Zader666/hinoesean-akses",
-        "fileSize": 25304,
-        "status": 1,
-        "language": "id",
-        "authors": [
-            "HinoeSean"
-        ],
-        "tvTypes": [
-            "Anime",
-            "TvSeries",
-            "Movie"
-        ],
-        "version": 2,
-        "internalName": "Oploverz",
-        "description": "Oploverz - Anime, Donghua, dan Live Action Sub Indo",
-        "url": "https://raw.githubusercontent.com/Zader666/hinoesean-akses/builds/Oploverz.cs3",
-        "name": "Oploverz"
     }
 ]
