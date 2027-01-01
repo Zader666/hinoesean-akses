@@ -470,6 +470,8 @@ class MovieBoxProvider : MainAPI() {
         // The API answers region-blocked requests with a short placeholder clip.
         if (blankRes && duration in 1..120) return false
         if (stream.url.contains("/preview/", ignoreCase = true)) return false
+        if (stream.url.contains("macdn.aoneroom.com/other/", ignoreCase = true)) return false
+        if (duration in 1..300) return false
         return true
     }
 
@@ -612,6 +614,8 @@ class MovieBoxProvider : MainAPI() {
                 } ?: break
                 val files = data.list.orEmpty().filter { file ->
                     !file.resourceLink.isNullOrBlank() &&
+                        !file.resourceLink.contains("macdn.aoneroom.com/other/", true) &&
+                        !file.resourceLink.contains("/preview/", true) &&
                         (payload.ep == 0 || (file.se == payload.se && file.ep == payload.ep))
                 }
                 if (files.isEmpty()) break
