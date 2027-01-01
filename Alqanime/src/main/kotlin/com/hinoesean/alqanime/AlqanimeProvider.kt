@@ -116,8 +116,8 @@ class AlqanimeProvider : MainAPI() {
             "Lagi Hangat", "Rilisan Terbaru", "Selesai Tayang", "Film Layar Lebar",
         )
         val lists = mutableListOf<HomePageList>()
-        val headings = doc.select("h1, h2, h3")
-        for ((index, heading) in headings.withIndex()) {
+        val headings: List<Element> = doc.select("h1, h2, h3")
+        for (heading in headings) {
             val headingText = heading.text().trim()
             val name = sectionNames.firstOrNull { headingText.contains(it, true) }
                 ?: continue
