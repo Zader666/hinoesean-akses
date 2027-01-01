@@ -52,7 +52,7 @@ import javax.net.ssl.SSLSocketFactory
  * hidden everywhere: home, search, recommendations and the detail page.
  */
 class MovieBoxProvider : MainAPI() {
-    override var mainUrl = "https://moviebox26.com"
+    override var mainUrl = "https://themoviebox.org"
     override var name = "MovieBox"
     override val hasMainPage = true
     override var lang = "en"
@@ -76,8 +76,8 @@ class MovieBoxProvider : MainAPI() {
     private val playUa =
         "com.community.oneroom/50020134 (Linux; U; Android 14; en_IN; Pixel 8; Build/UD1A.230803.041; Cronet/145.0.7582.0)"
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
-    private val h5Base get() = "$mainUrl/wefeed-h5api-bff"
-    private val hostName get() = URI(mainUrl).host ?: "moviebox26.com"
+    private val h5Base get() = "https://h5-api.aoneroom.com/wefeed-h5api-bff"
+    private val hostName get() = "themoviebox.org"
 
     // ---------------------------------------------------------------- filter
 
@@ -167,7 +167,7 @@ class MovieBoxProvider : MainAPI() {
         val now = System.currentTimeMillis()
         if (!force && !webToken.isNullOrBlank() && now - webTokenAt < 3_600_000) return webToken
         return try {
-            val res = app.get("$h5Base/home-v2?host=$hostName", headers = webHeaders(null))
+            val res = app.get("$h5Base/home?host=$hostName", headers = webHeaders(null))
             val xUser = res.headers["x-user"] ?: res.headers["X-User"]
             val token = xUser?.let { tryParseJson<Map<String, String>>(it)?.get("token") }
             if (!token.isNullOrBlank()) {
@@ -238,7 +238,7 @@ class MovieBoxProvider : MainAPI() {
             else -> {
                 if (page > 1) return newHomePageResponse(emptyList(), hasNext = false)
                 val data = tryParseJson<Envelope<HomeData>>(
-                    app.get("$h5Base/home-v2?host=$hostName", headers = webHeaders()).text
+                    app.get("$h5Base/home?host=$hostName", headers = webHeaders()).text
                 )?.data
                 val lists = data?.operatingList.orEmpty().mapNotNull { section ->
                     val title = section.title?.trim().orEmpty()
