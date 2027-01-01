@@ -594,9 +594,15 @@ class MovieBoxProvider : MainAPI() {
         var emitted = false
         for (resolution in resolutions) {
             for (page in 1..5) {
-                val path = "resource/v2?subjectId=${payload.subjectId}" +
-                    "&se=${payload.se}&ep=${payload.ep}&page=$page" +
-                    "&perPage=20&resolution=$resolution&all=0&pagerMode=0"
+                val path = if (payload.ep == 0) {
+                    "resource?subjectId=${payload.subjectId}&page=$page" +
+                        "&perPage=20&resolution=$resolution&isVip=true"
+                } else {
+                    "resource/v2?subjectId=${payload.subjectId}&page=$page&perPage=20" +
+                        "&all=0&startPosition=1&endPosition=1&pagerMode=2" +
+                        "&resolution=$resolution&se=${payload.se}" +
+                        "&epFrom=${payload.ep}&epTo=${payload.ep}&isVip=true"
+                }
                 val url = "https://api3.aoneroom.com/wefeed-mobile-bff/subject-api/$path"
                 val data = try {
                     val res = app.get(url, headers = mobileHeaders(url, "IN", "Asia/Calcutta"))
