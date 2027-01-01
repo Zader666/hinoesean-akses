@@ -10,7 +10,7 @@ import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.TvType
 import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.mainPageOf
-import com.lagradost.cloudstream3.newAnimeLoadResponse
+import com.lagradost.cloudstream3.newTvSeriesLoadResponse
 import com.lagradost.cloudstream3.newAnimeSearchResponse
 import com.lagradost.cloudstream3.newEpisode
 import com.lagradost.cloudstream3.newHomePageResponse
@@ -29,7 +29,6 @@ import org.jsoup.nodes.Document
  * The site is a SvelteKit app: catalog/detail pages are server-rendered HTML,
  * and episode/movie watch pages carry their stream sources inside the
  * SvelteKit `__data.json` payload (Blogger video embeds, Filedon, etc.).
- * Adult/erotic titles are hidden everywhere.
  */
 class OploverzProvider : MainAPI() {
     override var mainUrl = "https://oploverz.xin"
@@ -48,12 +47,6 @@ class OploverzProvider : MainAPI() {
     private val ua =
         "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
 
-    private val adultRegex = Regex(
-        """(?i)\b(hentai|ecchi|bokep|porn\w*|adult|erotic\w*|xxx|jav|nude|nudity|underwear|panties|lingerie)\b|(?<!\d)(18|21)\+(?!\d)"""
-    )
-
-    private fun isBlocked(text: String): Boolean = adultRegex.containsMatchIn(text)
-
     private suspend fun fetchDoc(url: String): Document {
         val res = app.get(url, headers = mapOf("User-Agent" to ua, "Referer" to "$mainUrl/"))
         return Jsoup.parse(res.text, url)
@@ -61,7 +54,7 @@ class OploverzProvider : MainAPI() {
 
     private fun card(title: String, href: String, poster: String?): SearchResponse? {
         val clean = title.trim()
-        if (clean.isEmpty() || isBlocked(clean)) return null
+        if (clean.isEmpty()) return null
         val url = if (href.startsWith("http")) href else "$mainUrl$href"
         return if (url.contains("/movie/")) {
             newMovieSearchResponse(clean, url, TvType.Movie) { posterUrl = poster }
@@ -115,7 +108,7 @@ class OploverzProvider : MainAPI() {
 
     override suspend fun search(query: String): List<SearchResponse> {
         val q = query.trim()
-        if (q.isEmpty() || isBlocked(q)) return emptyList()
+        if (q.isEmpty()) return emptyList()
         // The site search is client-side over the full alphabetical index.
         val doc = fetchDoc("$mainUrl/series")
         return doc.select("a[href^=/series/], a[href^=/movie/]")
@@ -143,13 +136,12 @@ class OploverzProvider : MainAPI() {
             .substringBefore(" Sub Indo")
             .substringBefore(" | Oploverz")
             .trim()
-        if (title.isEmpty() || isBlocked(title)) return null
+        if (title.isEmpty()) return null
         val poster = doc.selectFirst("meta[property=og:image]")?.attr("content")
         val plot = doc.selectFirst("meta[name=description]")?.attr("content")
         val genreText = doc.select("dd").firstOrNull { dd ->
             dd.previousElementSibling()?.text()?.contains("Genre", true) == true
         }?.text().orEmpty()
-        if (isBlocked(genreText)) return null
         val tags = genreText.split(",").map { it.trim() }.filter { it.isNotEmpty() }
 
         return if (url.contains("/movie/")) {
@@ -178,11 +170,10 @@ class OploverzProvider : MainAPI() {
                     name = "Episode $ep"
                 }
             }
-            newAnimeLoadResponse(title, url, TvType.Anime) {
+            newTvSeriesLoadResponse(title, url, TvType.Anime, episodes) {
                 posterUrl = poster
                 this.plot = plot
                 this.tags = tags
-                addEpisodes(com.lagradost.cloudstream3.DubStatus.Subbed, episodes)
             }
         }
     }
