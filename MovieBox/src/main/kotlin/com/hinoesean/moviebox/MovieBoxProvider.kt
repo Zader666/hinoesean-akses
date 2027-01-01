@@ -52,7 +52,7 @@ import javax.net.ssl.SSLSocketFactory
  * hidden everywhere: home, search, recommendations and the detail page.
  */
 class MovieBoxProvider : MainAPI() {
-    override var mainUrl = "https://themoviebox.org"
+    override var mainUrl = "https://movibox.net"
     override var name = "MovieBox"
     override val hasMainPage = true
     override var lang = "en"
@@ -77,7 +77,7 @@ class MovieBoxProvider : MainAPI() {
         "com.community.oneroom/50020134 (Linux; U; Android 14; en_IN; Pixel 8; Build/UD1A.230803.041; Cronet/145.0.7582.0)"
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
     private val h5Base get() = "https://h5-api.aoneroom.com/wefeed-h5api-bff"
-    private val hostName get() = "themoviebox.org"
+    private val hostName get() = "movibox.net"
 
     // ---------------------------------------------------------------- filter
 
