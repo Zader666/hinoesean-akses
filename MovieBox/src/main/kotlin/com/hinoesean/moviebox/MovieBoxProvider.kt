@@ -90,7 +90,7 @@ class MovieBoxProvider : MainAPI() {
         "hentai", "ecchi", "xxx", "18+", "21+", "nc-17", "softcore", "hardcore",
     )
     private val adultTextRegex = Regex(
-        """(?i)\b(bokep|porn\w*|hentai|ecchi|xxx|erotic\w*|softcore|hardcore|sex\s*tape|adult\s+(film|movie|video|content)|anime\s+edition)\b|(?<!\d)(18|21)\+(?!\d)"""
+        """(?i)\b(bokep|porn\w*|hentai|ecchi|xxx|erotic\w*|softcore|hardcore|sex\s*tape|adult\s+(film|movie|video|content)|anime\s+edition|underwear|panties|lingerie|nude|nudity|striptease|seduct\w*|sensual|aphrodisiac|libido)\b|(?<!\d)(18|21)\+(?!\d)"""
     )
     private val adultQueryRegex = Regex(
         """(?i)\b(bokep|porn\w*|adult|sex|hentai|ecchi|xxx|erotic\w*|jav|nude|nudity)\b|(?<!\d)(18|21)\+(?!\d)"""
@@ -376,6 +376,7 @@ class MovieBoxProvider : MainAPI() {
         callback: (com.lagradost.cloudstream3.utils.ExtractorLink) -> Unit,
     ): Boolean {
         val payload = tryParseJson<PlayPayload>(data) ?: return false
+        emittedUrls.clear()
         var found = false
 
         // 1) Web mirrors over raw TLS (header values OkHttp cannot send),
@@ -387,8 +388,8 @@ class MovieBoxProvider : MainAPI() {
         }
         if (mirror != null) found = emitStreams(mirror, "MovieBox", callback) || found
 
-        // 2) Signed mobile subject-api.
-        if (!found) {
+        // 2) Signed mobile subject-api (also collected, deduped by URL).
+        run {
             val mobile = try {
                 fetchMobilePlay(payload)
             } catch (_: Exception) {
@@ -398,12 +399,13 @@ class MovieBoxProvider : MainAPI() {
         }
 
         // 3) Download-style resource files from the mobile API.
-        if (!found) {
-            found = try {
+        run {
+            val resourceFound = try {
                 emitResourceFiles(payload, callback)
             } catch (_: Exception) {
                 false
             }
+            found = resourceFound || found
         }
 
         // 4) Plain web play endpoint.
@@ -435,6 +437,8 @@ class MovieBoxProvider : MainAPI() {
 
         return found
     }
+
+    private val emittedUrls = mutableSetOf<String>()
 
     private fun isRealStream(stream: StreamItem): Boolean {
         if (stream.url.isNullOrBlank() || stream.vipLocked == true) return false
@@ -469,14 +473,24 @@ class MovieBoxProvider : MainAPI() {
             }
             return headers
         }
-        data.streams.orEmpty().filter { isRealStream(it) }.forEach { stream ->
+        data.streams.orEmpty().filter { isRealStream(it) && emittedUrls.add(it.url!!) }
+            .sortedBy { if (it.codecName?.contains("hevc", true) == true) 1 else 0 }
+            .forEach { stream ->
             val label = stream.resolutions?.takeIf { it.isNotBlank() } ?: "Auto"
+            val streamUrl = stream.url!!
+            val linkType = when {
+                stream.format.equals("DASH", true) ||
+                    streamUrl.contains(".mpd", true) -> ExtractorLinkType.DASH
+                stream.format.equals("HLS", true) ||
+                    streamUrl.contains(".m3u8", true) -> ExtractorLinkType.M3U8
+                else -> ExtractorLinkType.VIDEO
+            }
             callback(
                 newExtractorLink(
                     source = source,
                     name = "$source $label",
-                    url = stream.url!!,
-                    type = ExtractorLinkType.VIDEO,
+                    url = streamUrl,
+                    type = linkType,
                 ) {
                     referer = "$mainUrl/"
                     quality = getQualityFromName(label)
@@ -485,7 +499,7 @@ class MovieBoxProvider : MainAPI() {
             )
             emitted = true
         }
-        data.hls.orEmpty().filter { isRealStream(it) }.forEach { stream ->
+        data.hls.orEmpty().filter { isRealStream(it) && emittedUrls.add(it.url!!) }.forEach { stream ->
             callback(
                 newExtractorLink(
                     source = source,
@@ -499,7 +513,7 @@ class MovieBoxProvider : MainAPI() {
             )
             emitted = true
         }
-        data.dash.orEmpty().filter { isRealStream(it) }.forEach { stream ->
+        data.dash.orEmpty().filter { isRealStream(it) && emittedUrls.add(it.url!!) }.forEach { stream ->
             callback(
                 newExtractorLink(
                     source = source,
