@@ -85,7 +85,7 @@ class AlqanimeProvider : MainAPI() {
         if (path.isEmpty() || path.contains('/')) return null
         if (path in setOf("wp-admin", "wp-login.php", "feed", "comments")) return null
         val titleAttr = anchor.attr("title").ifBlank {
-            anchor.selectFirst("img")?.attr("alt").orEmpty()
+            anchor.select("img").firstOrNull()?.attr("alt").orEmpty()
         }
         val title = cleanTitle(titleAttr.ifBlank { anchor.text() })
         if (title.length < 2) return null
@@ -115,7 +115,7 @@ class AlqanimeProvider : MainAPI() {
             return newHomePageResponse(
                 if (cards.isEmpty()) emptyList()
                 else listOf(HomePageList("Rilisan Terbaru", cards)),
-                hasNext = doc.selectFirst("a.next, .pagination a:contains(Next)") != null,
+                hasNext = doc.select("a.next, .pagination a:contains(Next)").firstOrNull() != null,
             )
         }
         if (page > 1) return newHomePageResponse(emptyList(), hasNext = false)
@@ -168,11 +168,11 @@ class AlqanimeProvider : MainAPI() {
 
     override suspend fun load(url: String): LoadResponse? {
         val doc = fetch(url)
-        val rawTitle = doc.selectFirst("h1")?.text()?.trim().orEmpty()
+        val rawTitle = doc.select("h1").firstOrNull()?.text()?.trim().orEmpty()
         if (rawTitle.isEmpty()) return null
         val title = cleanTitle(rawTitle)
-        val poster: String? = doc.selectFirst("meta[property=og:image]")?.attr("content")
-            ?: doc.selectFirst("article img, .thumb img, .poster img")?.let { img ->
+        val poster: String? = doc.select("meta[property=og:image]").firstOrNull()?.attr("content")
+            ?: doc.select("article img, .thumb img, .poster img").firstOrNull()?.let { img ->
                 resolveUrl(img.attr("src").ifBlank { img.attr("data-src") })
                     .takeIf { it.isNotBlank() }
             }
