@@ -337,7 +337,7 @@ class OploverzProvider : MainAPI() {
 
     // ---- loadLinks: parallel hosts, validated emits, anti-mental ----
 
-    private data class Mirror(val url: String, val server: String, val quality: Int)
+    private data class Mirror(val url: String, val server: String, val quality: Int, val stream: Boolean = false)
 
     /** "Filedon" + 720 -> "Filedon 720p"; never repeats the quality. */
     private fun displayName(base: String, quality: Int): String {
@@ -483,7 +483,7 @@ class OploverzProvider : MainAPI() {
             url.contains("mirrored.to") || url.contains("mir.cr") -> "Mirror"
             else -> "Server"
         }
-        fun add(url: String, label: String, qualityHint: Int = Qualities.Unknown.value) {
+        fun add(url: String, label: String, qualityHint: Int = Qualities.Unknown.value, stream: Boolean = false) {
             val clean = url.trim().trimEnd('"', ',', ']', ')')
             if (!clean.startsWith("http")) return
             // Batch archives (.rar/.zip) cannot stream.
@@ -505,7 +505,7 @@ class OploverzProvider : MainAPI() {
             val quality = qualityHint.takeIf { it != Qualities.Unknown.value }
                 ?: getQualityFromName(label).takeIf { it != Qualities.Unknown.value }
                 ?: getQualityFromName(clean)
-            mirrors.add(Mirror(clean, label, quality))
+            mirrors.add(Mirror(clean, label, quality, stream))
         }
         // streamUrl entries use UNQUOTED keys, e.g.
         // streamUrl:[{source:"Nonton Online 480p",url:"https://filedon.co/embed/..."}]
@@ -521,7 +521,7 @@ class OploverzProvider : MainAPI() {
                     source.contains("mkv", true) -> " MKV"
                     else -> ""
                 }
-                add(url, label, getQualityFromName(source))
+                add(url, label, getQualityFromName(source), stream = true)
             }
         // download_links entries live in
         // downloadUrl:[{format:"mp4"|"mkv"|"x265 mkv | versi hemat"|
@@ -610,7 +610,15 @@ class OploverzProvider : MainAPI() {
                 url.contains("gofile.io") -> 3
                 else -> 4
             }
-            val ordered = mirrors.sortedBy { priority(it.url) }
+            // Stream mirrors first: series stream MP4 is 480/720p while
+            // download entries add 1080p MKV/x265, and the player picks
+            // the highest quality — MKV/HEVC bounces on phone (all
+            // series mental, movies fine because their stream is 1080p
+            // MP4; user report 2027-01-03). Download mirrors only run
+            // when no stream link validated.
+            val ordered = mirrors.filter { it.stream }
+                .sortedBy { priority(it.url) }
+                .ifEmpty { mirrors.sortedBy { priority(it.url) } }
             val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
             val semaphore = Semaphore(8)
             val jobs = ordered.map { mirror ->
@@ -635,12 +643,42 @@ class OploverzProvider : MainAPI() {
                 val first = state.firstAt.get()
                 if (first > 0L && now - first > 4_000) break
                 if (first == 0L && now - startedAt > 12_000 &&
-                    state.fallbacks.isNotEmpty()
+                    state.fallbacks.isNotEmpty() && ordered.size == mirrors.size
                 ) {
                     state.emitFallbacks(callback)
                     break
                 }
                 delay(150)
+            }
+            if (state.emitted.get() == 0 && ordered.size < mirrors.size) {
+                val downloadJobs = mirrors.filter { !it.stream }
+                    .sortedBy { priority(it.url) }.map { mirror ->
+                        scope.launch {
+                            try {
+                                semaphore.withPermit {
+                                    withTimeoutOrNull(25_000) {
+                                        emitMirror(
+                                            mirror, pageUrl, state,
+                                            safeSubtitles, callback,
+                                        )
+                                    }
+                                }
+                            } catch (e: Exception) {
+                                if (e is CancellationException) throw e
+                            }
+                        }
+                    }
+                val dlDeadline = System.currentTimeMillis() + 20_000
+                while (downloadJobs.any { it.isActive } &&
+                    System.currentTimeMillis() < dlDeadline
+                ) {
+                    val first = state.firstAt.get()
+                    if (first > 0L &&
+                        System.currentTimeMillis() - first > 4_000
+                    ) break
+                    delay(150)
+                }
+                downloadJobs.forEach { it.cancel() }
             }
             if (state.emitted.get() == 0) state.emitFallbacks(callback)
             state.closed.set(true)
@@ -781,7 +819,9 @@ class OploverzProvider : MainAPI() {
                 headers = link.headers
                 referer = link.referer
             }
-            if (state.tryEmit(renamed, callback)) any = true
+            if (renamed.url.contains(".mkv", true)) {
+                state.addFallback(renamed)
+            } else if (emitValidated(renamed, state, callback)) any = true
         }
         return any
     }
@@ -839,8 +879,7 @@ class OploverzProvider : MainAPI() {
             val quality = getQualityFromName(streamUrl).takeIf {
                 it != Qualities.Unknown.value
             } ?: fileQuality ?: mirror.quality
-            val emitted = emitValidated(
-                newExtractorLink(
+            val link = newExtractorLink(
                     source = name,
                     name = displayName(baseLabel, quality),
                     url = streamUrl,
@@ -852,9 +891,15 @@ class OploverzProvider : MainAPI() {
                 ) {
                     this.quality = quality
                     headers = mapOf("User-Agent" to ua)
-                },
-                state, callback,
-            )
+                }
+            // MKV (often HEVC) bounces in the phone player; keep it
+            // only as a last-resort fallback behind MP4/HLS streams.
+            val emitted = if (streamUrl.contains(".mkv", true)) {
+                state.addFallback(link)
+                false
+            } else {
+                emitValidated(link, state, callback)
+            }
             any = emitted || any
         }
         return any
