@@ -300,9 +300,8 @@ class AnisailProvider : MainAPI() {
                 if (res.code != 200 && res.code != 206) {
                     false
                 } else {
-                    val contentType = res.headers.entries
-                        .firstOrNull { it.key.equals("Content-Type", true) }
-                        ?.value?.lowercase().orEmpty()
+                    val contentType = (res.headers["Content-Type"]
+                        ?: res.headers["content-type"]).orEmpty().lowercase()
                     when {
                         contentType.contains("text/html") -> false
                         isM3u8 -> res.text.contains("#EXTM3U")
