@@ -22,6 +22,28 @@
         "name": "Alqanime"
     },
     {
+        "iconUrl": "https://animeindo.me/favicon.ico",
+        "fileHash": "sha256-c703f7e1381457bf2aab5cc37ec383cb4859df8858bdda9edd821161951f68fb",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/Zader666/hinoesean-akses",
+        "fileSize": 36647,
+        "status": 1,
+        "language": "id",
+        "authors": [
+            "HinoeSean"
+        ],
+        "tvTypes": [
+            "Anime",
+            "AnimeMovie",
+            "OVA"
+        ],
+        "version": 1,
+        "internalName": "AnimeIndo",
+        "description": "AnimeIndo - Nonton Anime Sub Indo",
+        "url": "https://raw.githubusercontent.com/Zader666/hinoesean-akses/builds/AnimeIndo.cs3",
+        "name": "AnimeIndo"
+    },
+    {
         "iconUrl": "https://anisail.com/favicon.ico",
         "fileHash": "sha256-3d84a77c6aa1ef41d54ba3bc4965178dc5329b2ef97ec13be9edcece87d3e8c0",
         "apiVersion": 1,
