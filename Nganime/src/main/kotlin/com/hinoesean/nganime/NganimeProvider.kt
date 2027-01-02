@@ -93,6 +93,11 @@ class NganimeProvider : MainAPI() {
         "popular" to "Popular Anime",
     )
 
+    /** org.json optString turns JSON null into the literal "null". */
+    private fun JSONObject.cleanString(key: String): String =
+        if (isNull(key)) "" else optString(key).trim()
+            .takeIf { !it.equals("null", true) }.orEmpty()
+
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
 
     private suspend fun postJson(url: String, body: JSONObject, referer: String): String =
@@ -278,13 +283,15 @@ class NganimeProvider : MainAPI() {
 
         // Union episode numbers across all providers.
         val episodeTitles = sortedMapOf<Int, String>()
-        for (provider in episodeProviders(anilistId, releasing)) {
+        val allProviders = episodeProviders(anilistId, releasing) +
+            episodeProviders(anilistId, !releasing)
+        for (provider in allProviders) {
             val episodes = provider.optJSONArray("episodes") ?: continue
             for (i in 0 until episodes.length()) {
                 val episode = episodes.optJSONObject(i) ?: continue
                 val number = episode.optInt("number", 0)
                 if (number <= 0) continue
-                val epTitle = episode.optString("title").trim()
+                val epTitle = episode.cleanString("title")
                 val existing = episodeTitles[number]
                 if (existing == null ||
                     (existing.isBlank() && epTitle.isNotBlank()) ||
@@ -297,7 +304,8 @@ class NganimeProvider : MainAPI() {
         val episodes = episodeTitles.entries.map { (number, epTitle) ->
             newEpisode("$anilistId|$number|$releasing") {
                 name = epTitle.takeIf {
-                    it.isNotBlank() && it.toIntOrNull() == null &&
+                    it.isNotBlank() && !it.equals("null", true) &&
+                        it.toIntOrNull() == null &&
                         !it.contains("Episode $number", true)
                 } ?: "Episode $number"
                 episode = number
@@ -339,7 +347,9 @@ class NganimeProvider : MainAPI() {
 
         // Every provider that has this episode, Indo-sub provider first.
         val candidates = mutableListOf<Pair<String, String>>()
-        for (provider in episodeProviders(anilistId, releasing)) {
+        val allProviders = episodeProviders(anilistId, releasing) +
+            episodeProviders(anilistId, !releasing)
+        for (provider in allProviders) {
             val providerId = provider.optString("providerId").trim()
             if (providerId.isEmpty()) continue
             val episodes = provider.optJSONArray("episodes") ?: continue
@@ -355,13 +365,16 @@ class NganimeProvider : MainAPI() {
         if (candidates.isEmpty()) return false
         fun priority(providerId: String): Int = when {
             providerId.contains("samehadaku", true) -> 0
-            providerId.contains("kickass", true) -> 1
-            providerId.contains("anitaku", true) -> 2
-            providerId.contains("animesaturn", true) -> 3
-            else -> 4
+            providerId.contains("reanime", true) -> 1
+            providerId.contains("kickass", true) -> 2
+            providerId.contains("anitaku", true) -> 3
+            providerId.contains("animesaturn", true) -> 4
+            else -> 5
         }
-        val ordered = candidates.distinctBy { it.first }
+        // Sub first for every provider, dub as extra fallback attempts.
+        val ordered = candidates.distinct()
             .sortedBy { priority(it.first) }
+            .flatMap { listOf(it to "sub", it to "dub") }
 
         val state = EmitState()
         val seenSubtitles = Collections.synchronizedSet(mutableSetOf<String>())
@@ -370,14 +383,15 @@ class NganimeProvider : MainAPI() {
         }
         return try {
             val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-            val semaphore = Semaphore(8)
+            val semaphore = Semaphore(10)
             val jobs = ordered.map { candidate ->
                 scope.launch {
                     try {
                         semaphore.withPermit {
-                            withTimeoutOrNull(16_000) {
+                            withTimeoutOrNull(22_000) {
                                 emitProviderSources(
-                                    candidate.first, candidate.second,
+                                    candidate.first.first, candidate.first.second,
+                                    candidate.second,
                                     anilistId, number, pageUrl, state,
                                     safeSubtitles, callback,
                                 )
@@ -388,12 +402,21 @@ class NganimeProvider : MainAPI() {
                     }
                 }
             }
-            val deadline = System.currentTimeMillis() + 32_000
+            val startedAt = System.currentTimeMillis()
+            val deadline = startedAt + 42_000
             while (jobs.any { it.isActive } && System.currentTimeMillis() < deadline) {
+                val now = System.currentTimeMillis()
                 val first = state.firstAt.get()
-                if (first > 0L && System.currentTimeMillis() - first > 5_000) break
+                if (first > 0L && now - first > 4_000) break
+                if (first == 0L && now - startedAt > 22_000 &&
+                    state.fallbacks.isNotEmpty()
+                ) {
+                    state.emitFallbacks(callback)
+                    break
+                }
                 delay(150)
             }
+            if (state.emitted.get() == 0) state.emitFallbacks(callback)
             state.closed.set(true)
             jobs.forEach { it.cancel() }
             state.emitted.get() > 0
@@ -407,6 +430,7 @@ class NganimeProvider : MainAPI() {
     private suspend fun emitProviderSources(
         providerId: String,
         watchId: String,
+        subType: String,
         anilistId: Int,
         number: Int,
         pageUrl: String,
@@ -425,7 +449,7 @@ class NganimeProvider : MainAPI() {
             .put("watchId", watchId)
             .put("episode", number.toString())
             .put("id", anilistId)
-            .put("sub", "sub")
+            .put("sub", subType)
         val text = try {
             postJson("$mainUrl/api/v2/source", body, pageUrl)
         } catch (e: Exception) {
@@ -450,20 +474,20 @@ class NganimeProvider : MainAPI() {
         var any = false
         for (i in 0 until sources.length()) {
             val source = sources.optJSONObject(i) ?: continue
-            val streamUrl = source.optString("url").trim()
+            val streamUrl = source.cleanString("url")
             if (!streamUrl.startsWith("http") || isSafelink(streamUrl)) continue
             val isM3u8 = source.optBoolean("isM3U8", streamUrl.contains(".m3u8", true))
             val headers = LinkedHashMap(responseHeaders)
-            source.optString("referer").takeIf { it.isNotBlank() }
+            source.cleanString("referer").takeIf { it.isNotBlank() }
                 ?.let { headers["Referer"] = it }
             if (headers.keys.none { it.equals("User-Agent", true) }) {
                 headers["User-Agent"] = ua
             }
-            val qualityText = source.optString("quality")
+            val qualityText = source.cleanString("quality")
             val emitted = emitValidated(
                 newExtractorLink(
                     source = name,
-                    name = providerId,
+                    name = if (subType == "dub") "$providerId (dub)" else providerId,
                     url = streamUrl,
                     type = if (isM3u8) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO,
                 ) {
@@ -475,13 +499,25 @@ class NganimeProvider : MainAPI() {
             )
             any = emitted || any
         }
-        if (any) {
+        // Emit subtitles whenever a source exists (validated or fallback);
+        // Indonesian first so the player defaults to it when present.
+        if (sources.length() > 0) {
             val subtitles = response.optJSONArray("subtitles")
             if (subtitles != null) {
-                for (i in 0 until subtitles.length()) {
-                    val subtitle = subtitles.optJSONObject(i) ?: continue
-                    val subUrl = subtitle.optString("url").trim()
-                    val lang = subtitle.optString("lang").trim()
+                val orderedSubs = (0 until subtitles.length())
+                    .mapNotNull { subtitles.optJSONObject(it) }
+                    .sortedBy {
+                        val lang = it.cleanString("lang")
+                        when {
+                            lang.contains("indonesia", true) ||
+                                lang.contains("(IND)", true) -> 0
+                            lang.contains("english", true) -> 1
+                            else -> 2
+                        }
+                    }
+                for (subtitle in orderedSubs) {
+                    val subUrl = subtitle.cleanString("url")
+                    val lang = subtitle.cleanString("lang")
                     if (subUrl.startsWith("http") && lang.isNotEmpty() &&
                         !lang.equals("Thumbnails", true)
                     ) {
@@ -559,6 +595,25 @@ class NganimeProvider : MainAPI() {
         private val seen: MutableSet<String> =
             Collections.synchronizedSet(mutableSetOf<String>())
         private val lock = Any()
+        val fallbacks: MutableList<ExtractorLink> =
+            Collections.synchronizedList(mutableListOf<ExtractorLink>())
+
+        fun addFallback(link: ExtractorLink) {
+            synchronized(fallbacks) {
+                if (fallbacks.none { it.url == link.url } && fallbacks.size < 12) {
+                    fallbacks.add(link)
+                }
+            }
+        }
+
+        fun emitFallbacks(callback: (ExtractorLink) -> Unit): Int {
+            val list = synchronized(fallbacks) { fallbacks.toList() }
+            var count = 0
+            for (link in list.take(6)) {
+                if (tryEmit(link, callback)) count++
+            }
+            return count
+        }
 
         fun tryEmit(link: ExtractorLink, callback: (ExtractorLink) -> Unit): Boolean {
             synchronized(lock) {
@@ -623,7 +678,12 @@ class NganimeProvider : MainAPI() {
             link.referer,
             link.type == ExtractorLinkType.M3U8 || link.url.contains(".m3u8", true),
         )
-        return alive && state.tryEmit(link, callback)
+        return if (alive) {
+            state.tryEmit(link, callback)
+        } else {
+            state.addFallback(link)
+            false
+        }
     }
 
     private fun isSafelink(url: String): Boolean =
