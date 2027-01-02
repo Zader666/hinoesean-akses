@@ -112,10 +112,10 @@
     },
     {
         "iconUrl": "https://oploverz.xin/favicon.png",
-        "fileHash": "sha256-5d855ed106277564aad6b122a5463374d5c24c1d46f8db17decee852a80d24d6",
+        "fileHash": "sha256-a76438eb5ec7d02b13552683f1356952843a56508c6d09bbb04ae276379f70dc",
         "apiVersion": 1,
         "repositoryUrl": "https://github.com/Zader666/hinoesean-akses",
-        "fileSize": 50137,
+        "fileSize": 75212,
         "status": 1,
         "language": "id",
         "authors": [
@@ -127,7 +127,7 @@
             "TvSeries",
             "Movie"
         ],
-        "version": 3,
+        "version": 4,
         "internalName": "Oploverz",
         "description": "Oploverz - Anime, Donghua, dan Live Action Sub Indo",
         "url": "https://raw.githubusercontent.com/Zader666/hinoesean-akses/builds/Oploverz.cs3",
