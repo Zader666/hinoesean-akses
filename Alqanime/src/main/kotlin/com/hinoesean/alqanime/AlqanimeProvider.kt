@@ -124,8 +124,11 @@ class AlqanimeProvider : MainAPI() {
         // most recent known section heading.
         val bySection = linkedMapOf<String, MutableList<SearchResponse>>()
         var current: String? = null
-        for (element in doc.select("h3, article.bs")) {
-            if (element.tagName() == "h3") {
+        // Section headings live in `.releases`; "Lagi Hangat Saat ini" is an
+        // h2 while the others are h3 (verified 2027-01-02), and card titles
+        // are h2 too, so the heading selector must stay scoped to .releases.
+        for (element in doc.select(".releases h2, .releases h3, article.bs")) {
+            if (element.tagName() == "h2" || element.tagName() == "h3") {
                 val text = element.text().trim()
                 current = sectionNames.firstOrNull { text.equals(it, true) }
                 continue
@@ -151,13 +154,22 @@ class AlqanimeProvider : MainAPI() {
 
     override suspend fun quickSearch(query: String): List<SearchResponse> = search(query)
 
-    /** Episode blocks: `.soraddl` with an `Episode NN` heading (or Batch). */
-    private fun episodeBlocks(doc: Document): List<Pair<Int?, Element>> =
+    /**
+     * Episode blocks: `.soraddl` with an `Episode NN` heading. BD batch
+     * titles instead have `Batch` (zip archives) plus a `Per Episode`
+     * container whose per-quality host folders/lists hold every episode
+     * file (e.g. Sousou no Frieren BD: "Per Episode 01 - 16" PixelDrain
+     * lists; Frieren 2nd Season: "Per Episode" GoFile folders, verified
+     * 2027-01-02). The heading match is anchored so "Per Episode 01 - 16"
+     * is not misread as episode 1.
+     * Returns (episode number or null, is per-episode container, block).
+     */
+    private fun episodeBlocks(doc: Document): List<Triple<Int?, Boolean, Element>> =
         doc.select(".soraddl").map { block ->
-            val heading = block.select(".sorattl h3, h3").firstOrNull()?.text().orEmpty()
-            val ep = Regex("(?i)episode\\s*0*(\\d+)").find(heading)
+            val heading = block.select(".sorattl h3, h3").firstOrNull()?.text()?.trim().orEmpty()
+            val ep = Regex("(?i)^episode\\s*0*(\\d+)").find(heading)
                 ?.groupValues?.get(1)?.toIntOrNull()
-            ep to block
+            Triple(ep, heading.contains("Per Episode", true), block)
         }
 
     override suspend fun load(url: String): LoadResponse? {
@@ -177,9 +189,18 @@ class AlqanimeProvider : MainAPI() {
             doc.select(".spe").text()
         )?.groupValues?.get(1)?.toIntOrNull()
 
-        val episodeNumbers = episodeBlocks(doc).mapNotNull { it.first }.distinct().sorted()
-        val isMovie = episodeNumbers.isEmpty() ||
+        val blocks = episodeBlocks(doc)
+        var episodeNumbers = blocks.mapNotNull { it.first }.distinct().sorted()
+        val isMovieType =
             Regex("Tipe:\\s*Movie", RegexOption.IGNORE_CASE).containsMatchIn(doc.text())
+        // BD batch series: no per-episode blocks, but a Per Episode
+        // container plus an episode count in `.spe` ("Episode: 28").
+        if (episodeNumbers.isEmpty() && !isMovieType && blocks.any { it.second }) {
+            val count = Regex("(?i)Episode:\\s*(\\d+)").find(doc.select(".spe").text())
+                ?.groupValues?.get(1)?.toIntOrNull() ?: 0
+            if (count > 1) episodeNumbers = (1..count).toList()
+        }
+        val isMovie = episodeNumbers.isEmpty() || isMovieType
 
         return if (isMovie) {
             newMovieLoadResponse(title, url, TvType.Movie, "$url|0") {
@@ -221,10 +242,11 @@ class AlqanimeProvider : MainAPI() {
         var found = false
         val seen = mutableSetOf<String>()
 
-        for ((blockEpisode, block) in episodeBlocks(doc)) {
-            // Series: only the chosen episode; Batch blocks (no number) are
-            // archives and skipped. Movie: every block.
-            if (episode != 0 && blockEpisode != episode) continue
+        for ((blockEpisode, isPerEpisode, block) in episodeBlocks(doc)) {
+            // Series: only the chosen episode, plus Per Episode containers
+            // (their host folders/lists are filtered by episode filename);
+            // Batch blocks are zip archives and skipped. Movie: every block.
+            if (episode != 0 && blockEpisode != episode && !isPerEpisode) continue
             for (row in block.select("table tr")) {
                 val quality = getQualityFromName(
                     row.select(".res").firstOrNull()?.text().orEmpty()
@@ -264,6 +286,13 @@ class AlqanimeProvider : MainAPI() {
         if (href.contains("gofile.io/d/")) {
             if (emitGoFile(href, episode, callback)) return true
             // Fall through to the built-in extractor as a last resort.
+        }
+        // PixelDrain list (Per Episode containers): resolve in-provider,
+        // keeping only the chosen episode's file.
+        Regex("pixeldrain\\.com/l/([A-Za-z0-9]+)").find(href)?.let { match ->
+            if (emitPixelDrainList(match.groupValues[1], quality, episode, callback)) {
+                return true
+            }
         }
         // PixelDrain: direct file API.
         Regex("pixeldrain\\.com/(?:u|api/file)/([A-Za-z0-9]+)").find(href)?.let { match ->
@@ -366,13 +395,7 @@ class AlqanimeProvider : MainAPI() {
             // ("..._01_720p.mp4"); keep only the chosen episode when such
             // names exist, otherwise the folder is per-episode already.
             val episodeFiles = if (episode > 0) {
-                val padded = episode.toString().padStart(2, '0')
-                files.filter { (fileName, _) ->
-                    Regex("""(?i)(?:^|[_\-\s.])(?:ep?|episode)?0*$episode(?:[_\-\s.]|$)""")
-                        .containsMatchIn(fileName) ||
-                        fileName.contains("_${padded}_") ||
-                        fileName.contains("_$padded.")
-                }
+                files.filter { (fileName, _) -> isEpisodeFile(fileName, episode) }
             } else {
                 emptyList()
             }
@@ -398,6 +421,66 @@ class AlqanimeProvider : MainAPI() {
                 )
             }
             true
+        } catch (e: Exception) {
+            if (e is java.util.concurrent.CancellationException) throw e
+            false
+        }
+    }
+
+    /** True when a host file name carries the given episode number. */
+    private fun isEpisodeFile(fileName: String, episode: Int): Boolean {
+        val padded = episode.toString().padStart(2, '0')
+        return Regex("""(?i)(?:^|[_\-\s.])(?:ep?|episode)?0*$episode(?:[_\-\s.]|$)""")
+            .containsMatchIn(fileName) ||
+            fileName.contains("_${padded}_") ||
+            fileName.contains("_$padded.")
+    }
+
+    /**
+     * PixelDrain list -> direct file links via GET /api/list/{id}
+     * (verified 2027-01-02 on Frieren BD 720p list snxPrGST: 16 mp4
+     * files named "..._BD_01_720p.mp4", range request 206).
+     */
+    private suspend fun emitPixelDrainList(
+        listId: String,
+        quality: Int,
+        episode: Int,
+        callback: (ExtractorLink) -> Unit,
+    ): Boolean {
+        return try {
+            val text = app.get(
+                "https://pixeldrain.com/api/list/$listId",
+                headers = mapOf("User-Agent" to ua),
+                timeout = 15L,
+            ).text
+            val filesArray = JSONObject(text).optJSONArray("files") ?: return false
+            var emitted = false
+            for (i in 0 until filesArray.length()) {
+                val file = filesArray.optJSONObject(i) ?: continue
+                val fileName = file.optString("name")
+                val fileId = file.optString("id")
+                if (fileId.isBlank() ||
+                    listOf(".mp4", ".mkv", ".webm")
+                        .none { fileName.contains(it, true) }
+                ) {
+                    continue
+                }
+                if (episode > 0 && !isEpisodeFile(fileName, episode)) continue
+                callback(
+                    newExtractorLink(
+                        source = "Alqanime",
+                        name = "PixelDrain",
+                        url = "https://pixeldrain.com/api/file/$fileId?download",
+                        type = ExtractorLinkType.VIDEO,
+                    ) {
+                        this.quality = getQualityFromName(fileName).takeIf { it > 0 }
+                            ?: quality
+                        headers = mapOf("User-Agent" to ua)
+                    }
+                )
+                emitted = true
+            }
+            emitted
         } catch (e: Exception) {
             if (e is java.util.concurrent.CancellationException) throw e
             false
