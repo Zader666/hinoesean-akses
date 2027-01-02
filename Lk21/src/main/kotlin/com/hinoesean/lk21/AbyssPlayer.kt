@@ -8,9 +8,12 @@ import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.newExtractorLink
 import okhttp3.Request
+import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
+import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.io.InputStream
 import java.io.InputStreamReader
 import java.io.OutputStream
@@ -129,10 +132,22 @@ object AbyssPlayer {
                 if (!seenLabels.add(source.label.lowercase())) continue
                 legacyUrl(info, mp4, media.optJSONArray("services"), source) ?: continue
             }
+            // Server label may already carry the quality ("hydrax 1080p");
+            // append the source label only when it is not already there,
+            // so the name never shows the quality twice.
+            val serverLabel = label.trim()
+            val displayName = if (
+                source.label.isBlank() ||
+                serverLabel.contains(source.label, ignoreCase = true)
+            ) {
+                "LK21 $serverLabel".trim()
+            } else {
+                "LK21 $serverLabel ${source.label}".trim()
+            }
             emit(
                 newExtractorLink(
                     "LK21",
-                    "LK21 $label ${source.label}".trim(),
+                    displayName,
                     localUrl,
                     ExtractorLinkType.VIDEO,
                 ) {
@@ -246,6 +261,23 @@ object AbyssPlayer {
  * Loopback proxy for Abyss files: decrypts the encrypted head of current
  * files and stitches legacy chunk files, always honouring Range so the
  * player can seek. Entries are evicted oldest-first past a small cap.
+ *
+ * Range handling notes (seek used to fail with ERROR_CODE_IO_BAD_HTTP_STATUS
+ * while plain playback worked):
+ *  - Suffix ranges ("bytes=-500", used to probe the mp4 tail) were parsed
+ *    as start=0/end=500, and open-ended ranges were forwarded upstream
+ *    verbatim in one huge request. Some Abyss CDN edges reject or cap
+ *    such requests (403/416) even though "bytes=0-" plays fine, and the
+ *    error status was forwarded straight to ExoPlayer.
+ *  - When upstream ignored Range and returned 200 with the whole file,
+ *    the proxy still claimed 206 starting at the seek offset while
+ *    streaming from byte 0, with a Content-Range running past EOF.
+ * Fixes: parse suffix/open/bounded ranges properly and clamp to the file
+ * size, fetch upstream in bounded windows, verify the actual
+ * Content-Range of every 206, skip bytes when upstream answers 200, and
+ * if a ranged request is refused (400/403/416) fall back once to a plain
+ * GET and skip to the offset. Client responses are always a consistent
+ * 200/206 with Content-Length, Content-Range and Accept-Ranges.
  */
 internal object AbyssProxy {
     class HeadEncrypted(
@@ -262,7 +294,28 @@ internal object AbyssProxy {
         val candidateUrls: (index: Long) -> List<String>,
     )
 
+    /** Parsed client Range: start==null means suffix range of [end] bytes. */
+    private class ByteRange(val start: Long?, val end: Long?)
+
+    private class ResolvedRange(val start: Long, val end: Long)
+
+    private class Window(
+        val response: Response,
+        /** Bytes to discard from the body before the wanted offset. */
+        val skip: Long,
+        val total: Long?,
+        /** True when this is a plain-GET fallback covering the rest. */
+        val fullStream: Boolean,
+    )
+
+    private class FetchResult(
+        val window: Window?,
+        val errorCode: Int,
+        val total: Long?,
+    )
+
     private const val MAX_ENTRIES = 96
+    private const val WINDOW = 8L * 1024 * 1024
     private val lock = Any()
     private val headEntries = LinkedHashMap<String, HeadEncrypted>()
     private val chunkEntries = LinkedHashMap<String, Chunked>()
@@ -319,6 +372,7 @@ internal object AbyssProxy {
 
     private fun handle(client: Socket) {
         client.soTimeout = 30_000
+        client.tcpNoDelay = true
         val reader = BufferedReader(InputStreamReader(client.getInputStream(), Charsets.ISO_8859_1))
         val requestLine = reader.readLine() ?: return
         val headers = generateSequence { reader.readLine()?.takeIf { it.isNotEmpty() } }
@@ -329,14 +383,12 @@ internal object AbyssProxy {
         val method = parts.getOrElse(0) { "GET" }
         val path = parts.getOrElse(1) { "/" }
         val id = path.trim('/').substringBefore('.').substringBefore('?')
-        val range = headers["range"]?.let { Regex("""bytes=(\d*)-(\d*)""").find(it) }
-        val start = range?.groupValues?.get(1)?.toLongOrNull() ?: 0L
-        val requestedEnd = range?.groupValues?.get(2)?.toLongOrNull()
+        val range = parseRange(headers["range"])
         val out = client.getOutputStream()
 
         val chunked = synchronized(lock) { chunkEntries[id] }
         if (chunked != null) {
-            serveChunked(chunked, method, start, requestedEnd, range != null, out)
+            serveChunked(chunked, method, range, out)
             out.flush()
             return
         }
@@ -346,57 +398,352 @@ internal object AbyssProxy {
             out.flush()
             return
         }
-        serveHeadEncrypted(head, method, start, requestedEnd, range != null, out)
+        serveHeadEncrypted(head, method, range, out)
         out.flush()
+    }
+
+    /** Single-range parser; malformed or multi-range headers are ignored. */
+    private fun parseRange(header: String?): ByteRange? {
+        val value = header?.trim() ?: return null
+        val match = Regex("""bytes=(\d*)-(\d*)""").matchEntire(value) ?: return null
+        val first = match.groupValues[1]
+        val second = match.groupValues[2]
+        if (first.isEmpty() && second.isEmpty()) return null
+        return if (first.isEmpty()) {
+            ByteRange(null, second.toLongOrNull() ?: return null)
+        } else {
+            ByteRange(first.toLongOrNull() ?: return null, second.toLongOrNull())
+        }
+    }
+
+    /**
+     * Resolve against a known total. Returns null when the range is not
+     * satisfiable. With total==null only non-suffix ranges resolve, with
+     * end clamped later once the total is known.
+     */
+    private fun resolve(range: ByteRange?, total: Long?): ResolvedRange? {
+        if (range == null) {
+            return ResolvedRange(0L, if (total != null) total - 1 else Long.MAX_VALUE / 4)
+        }
+        if (range.start == null) {
+            val suffix = range.end ?: return null
+            if (total == null || suffix <= 0L) return null
+            return ResolvedRange(maxOf(0L, total - suffix), total - 1)
+        }
+        val start = range.start ?: return null
+        if (total != null && start >= total) return null
+        var end = range.end ?: (if (total != null) total - 1 else Long.MAX_VALUE / 4)
+        if (total != null) end = minOf(end, total - 1)
+        if (end < start) return null
+        return ResolvedRange(start, end)
+    }
+
+    private fun upstreamRequest(
+        url: String,
+        headers: Map<String, String>,
+        rangeHeader: String?,
+        headOnly: Boolean = false,
+    ): Request = Request.Builder().url(url).apply {
+        headers.forEach { (key, value) -> header(key, value) }
+        header("Accept", "*/*")
+        // Ranges must address the raw file bytes, never a gzip variant.
+        header("Accept-Encoding", "identity")
+        if (rangeHeader != null) header("Range", rangeHeader)
+        if (headOnly) head()
+    }.build()
+
+    /** Total from a response: Content-Range total, else 200 Content-Length. */
+    private fun totalOf(response: Response): Long? {
+        response.header("Content-Range")?.substringAfterLast('/')
+            ?.toLongOrNull()?.takeIf { it > 0 }?.let { return it }
+        if (response.code == 200) {
+            (response.body?.contentLength() ?: -1L).takeIf { it > 0 }?.let { return it }
+        }
+        return null
+    }
+
+    /** Probe the file size upstream (HEAD, falling back to bytes=0-0). */
+    private fun probeTotal(entry: HeadEncrypted): Long? {
+        for (headOnly in listOf(true, false)) {
+            val total = runCatching {
+                app.baseClient.newCall(
+                    upstreamRequest(
+                        entry.url,
+                        entry.headers,
+                        if (headOnly) null else "bytes=0-0",
+                        headOnly,
+                    )
+                ).execute().use { response ->
+                    if (response.isSuccessful) totalOf(response) else null
+                }
+            }.getOrNull()
+            if (total != null) return total
+        }
+        return null
+    }
+
+    /**
+     * Fetch upstream bytes starting at [start] (window ends at [end]).
+     * A 206 is checked against its real Content-Range; a 200 means the
+     * range was ignored, so the caller skips to the offset. Refused
+     * ranged requests (400/403/416) retry once as a plain GET.
+     */
+    private fun fetchWindow(
+        entry: HeadEncrypted,
+        start: Long,
+        end: Long,
+    ): FetchResult {
+        val ranged = runCatching {
+            app.baseClient.newCall(
+                upstreamRequest(entry.url, entry.headers, "bytes=$start-$end")
+            ).execute()
+        }.getOrElse { return FetchResult(null, 502, null) }
+        when {
+            ranged.code == 206 -> {
+                val actualStart = ranged.header("Content-Range")
+                    ?.substringAfter("bytes ", "")?.substringBefore('-')
+                    ?.toLongOrNull()
+                if (actualStart == null || actualStart > start) {
+                    val total = totalOf(ranged)
+                    ranged.close()
+                    return fetchFull(entry, start, total)
+                }
+                return FetchResult(
+                    Window(ranged, start - actualStart, totalOf(ranged), false),
+                    206,
+                    totalOf(ranged),
+                )
+            }
+            ranged.code == 200 -> {
+                return FetchResult(
+                    Window(ranged, start, totalOf(ranged), true),
+                    200,
+                    totalOf(ranged),
+                )
+            }
+            ranged.code == 400 || ranged.code == 403 || ranged.code == 416 -> {
+                val total = totalOf(ranged)
+                ranged.close()
+                return fetchFull(entry, start, total)
+            }
+            else -> {
+                val total = totalOf(ranged)
+                val code = ranged.code
+                ranged.close()
+                return FetchResult(null, code, total)
+            }
+        }
+    }
+
+    /** Plain GET fallback: stream the whole file, caller skips to offset. */
+    private fun fetchFull(
+        entry: HeadEncrypted,
+        start: Long,
+        knownTotal: Long?,
+    ): FetchResult {
+        val response = runCatching {
+            app.baseClient.newCall(
+                upstreamRequest(entry.url, entry.headers, null)
+            ).execute()
+        }.getOrElse { return FetchResult(null, 502, knownTotal) }
+        if (!response.isSuccessful) {
+            val code = response.code
+            val total = totalOf(response) ?: knownTotal
+            response.close()
+            return FetchResult(null, code, total)
+        }
+        val actualStart = if (response.code == 206) {
+            response.header("Content-Range")
+                ?.substringAfter("bytes ", "")?.substringBefore('-')
+                ?.toLongOrNull() ?: 0L
+        } else {
+            0L
+        }
+        if (actualStart > start) {
+            val total = totalOf(response) ?: knownTotal
+            response.close()
+            return FetchResult(null, 502, total)
+        }
+        val total = totalOf(response) ?: knownTotal
+        return FetchResult(
+            Window(response, start - actualStart, total, true),
+            response.code,
+            total,
+        )
     }
 
     private fun serveHeadEncrypted(
         entry: HeadEncrypted,
         method: String,
-        start: Long,
-        requestedEnd: Long?,
-        partial: Boolean,
+        range: ByteRange?,
         out: OutputStream,
     ) {
-        val request = Request.Builder().url(entry.url).apply {
-            entry.headers.forEach { (key, value) -> header(key, value) }
-            header("Range", "bytes=$start-${requestedEnd ?: ""}")
-        }.build()
-        app.baseClient.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) {
-                respond(out, response.code, "Upstream Error", 0, null, null)
-                return
+        var total = entry.size.takeIf { it > 0 }
+        // Suffix ranges and HEAD need the size before anything else.
+        if (total == null && (range?.start == null && range != null ||
+                method.equals("HEAD", true))
+        ) {
+            total = probeTotal(entry)
+        }
+        val resolved = resolve(range, total)
+        if (resolved == null) {
+            if (total != null) {
+                respond(out, 416, "Range Not Satisfiable", 0, "bytes */$total", null)
+            } else {
+                respond(out, 416, "Range Not Satisfiable", 0, null, null)
             }
-            val total = response.header("Content-Range")?.substringAfterLast('/')
-                ?.toLongOrNull() ?: entry.size.takeIf { it > 0 }
-            val body = response.body
-            val length = body.contentLength()
-            val end = when {
-                length >= 0 -> start + length - 1
-                requestedEnd != null -> requestedEnd
-                total != null -> total - 1
-                else -> -1L
+            return
+        }
+        val start = resolved.start
+        var end = resolved.end
+        val partial = range != null
+
+        if (method.equals("HEAD", true)) {
+            val length = if (total != null || end < Long.MAX_VALUE / 8) {
+                end - start + 1
+            } else {
+                null
             }
-            val isPartial = partial || response.code == 206 || start > 0
             respond(
                 out,
-                if (isPartial) 206 else 200,
-                if (isPartial) "Partial Content" else "OK",
-                length.takeIf { it >= 0 },
-                if (isPartial && total != null && end >= start) "bytes $start-$end/$total" else null,
+                if (partial) 206 else 200,
+                if (partial) "Partial Content" else "OK",
+                length,
+                if (partial) contentRange(start, end, total) else null,
                 "video/mp4",
             )
-            if (method.equals("HEAD", true)) return
-            copyDecryptingHead(body.byteStream(), out, entry.key, start)
+            return
+        }
+
+        var headersSent = false
+        var position = start
+        var zeroProgress = 0
+        while (position <= end) {
+            val windowEnd = minOf(end, position + WINDOW - 1)
+            val fetch = fetchWindow(entry, position, windowEnd)
+            val window = fetch.window
+            if (window == null) {
+                if (!headersSent) {
+                    if (fetch.errorCode == 416 && fetch.total != null) {
+                        respond(
+                            out, 416, "Range Not Satisfiable", 0,
+                            "bytes */${fetch.total}", null,
+                        )
+                    } else {
+                        respond(out, fetch.errorCode, "Upstream Error", 0, null, null)
+                    }
+                }
+                return
+            }
+            if (total == null) total = window.total ?: fetch.total
+            if (total != null && end > total - 1) end = total - 1
+            if (position > end) {
+                window.response.close()
+                break
+            }
+            if (!headersSent) {
+                val length = if (total != null || end < Long.MAX_VALUE / 8) {
+                    end - start + 1
+                } else {
+                    null
+                }
+                respond(
+                    out,
+                    if (partial) 206 else 200,
+                    if (partial) "Partial Content" else "OK",
+                    length,
+                    if (partial) contentRange(start, end, total) else null,
+                    "video/mp4",
+                )
+                headersSent = true
+            }
+            val take = if (window.fullStream) {
+                end - position + 1
+            } else {
+                minOf(windowEnd, end) - position + 1
+            }
+            val written = try {
+                copyDecryptingHead(
+                    window.response.body!!.byteStream(),
+                    out,
+                    entry.key,
+                    position,
+                    window.skip,
+                    take,
+                )
+            } finally {
+                window.response.close()
+            }
+            out.flush()
+            if (window.fullStream && total == null && written < take) {
+                // Plain-GET fallback hit EOF; total was never advertised,
+                // so there is nothing more to fetch.
+                position += written
+                break
+            }
+            if (written <= 0L) {
+                // Upstream EOF before the promised end: stop rather than
+                // spin, unless a retry can still make progress.
+                if (++zeroProgress >= 2 || total != null && position >= total) break
+            } else {
+                zeroProgress = 0
+                position += written
+            }
+        }
+        if (!headersSent) {
+            // Range resolved past a total learned only from upstream.
+            if (total != null && start >= total) {
+                respond(out, 416, "Range Not Satisfiable", 0, "bytes */$total", null)
+            } else {
+                respond(
+                    out,
+                    if (partial) 206 else 200,
+                    if (partial) "Partial Content" else "OK",
+                    0,
+                    if (partial) contentRange(start, end, total) else null,
+                    "video/mp4",
+                )
+            }
         }
     }
 
-    private fun copyDecryptingHead(input: InputStream, out: OutputStream, key: ByteArray, start: Long) {
-        val cipher = if (start < 65_536L) cipherAt(key, start) else null
+    private fun contentRange(start: Long, end: Long, total: Long?): String =
+        "bytes $start-$end/${total?.toString() ?: "*"}"
+
+    /**
+     * Discard [skip] bytes, then copy [take] bytes starting at absolute
+     * file offset [start], decrypting the part inside the encrypted head.
+     * Returns bytes written; upstream read errors end the copy early so
+     * the caller can refetch the remainder, client write errors throw.
+     */
+    private fun copyDecryptingHead(
+        input: InputStream,
+        out: OutputStream,
+        key: ByteArray,
+        start: Long,
+        skip: Long,
+        take: Long,
+    ): Long {
         val buffer = ByteArray(64 * 1024)
+        var toSkip = skip
+        while (toSkip > 0) {
+            val read = try {
+                input.read(buffer, 0, minOf(buffer.size.toLong(), toSkip).toInt())
+            } catch (e: IOException) {
+                return 0L
+            }
+            if (read < 0) return 0L
+            toSkip -= read
+        }
+        val cipher = if (start < 65_536L) cipherAt(key, start) else null
         var position = start
-        while (true) {
-            val read = input.read(buffer)
+        var remaining = take
+        while (remaining > 0) {
+            val read = try {
+                input.read(buffer, 0, minOf(buffer.size.toLong(), remaining).toInt())
+            } catch (e: IOException) {
+                break
+            }
             if (read < 0) break
             if (cipher != null && position < 65_536L) {
                 val encrypted = minOf(read.toLong(), 65_536L - position).toInt()
@@ -405,7 +752,9 @@ internal object AbyssProxy {
             }
             out.write(buffer, 0, read)
             position += read
+            remaining -= read
         }
+        return position - start
     }
 
     private fun cipherAt(key: ByteArray, offset: Long): Cipher {
@@ -430,60 +779,114 @@ internal object AbyssProxy {
     private fun serveChunked(
         entry: Chunked,
         method: String,
-        start: Long,
-        requestedEnd: Long?,
-        partial: Boolean,
+        range: ByteRange?,
         out: OutputStream,
     ) {
-        if (start >= entry.size) {
-            respond(out, 416, "Range Not Satisfiable", 0, "bytes */${entry.size}", null)
+        val resolved = resolve(range, entry.size)
+        if (resolved == null) {
+            respond(
+                out, 416, "Range Not Satisfiable", 0,
+                "bytes */${entry.size}", null,
+            )
             return
         }
-        val end = minOf(requestedEnd ?: (entry.size - 1), entry.size - 1)
-        respond(
-            out,
-            if (partial) 206 else 200,
-            if (partial) "Partial Content" else "OK",
-            end - start + 1,
-            if (partial) "bytes $start-$end/${entry.size}" else null,
-            "video/mp4",
-        )
-        if (method.equals("HEAD", true)) return
+        val start = resolved.start
+        val end = resolved.end
+        val partial = range != null
+        if (method.equals("HEAD", true)) {
+            respond(
+                out,
+                if (partial) 206 else 200,
+                if (partial) "Partial Content" else "OK",
+                end - start + 1,
+                if (partial) "bytes $start-$end/${entry.size}" else null,
+                "video/mp4",
+            )
+            return
+        }
 
-        val buffer = ByteArray(64 * 1024)
         var index = start / entry.chunkSize
         while (index * entry.chunkSize <= end) {
             val chunkStart = index * entry.chunkSize
             val from = maxOf(start, chunkStart) - chunkStart
             val to = minOf(end, chunkStart + entry.chunkSize - 1) - chunkStart
-            var served = false
-            for (url in entry.candidateUrls(index)) {
-                val request = Request.Builder().url(url).apply {
-                    entry.headers.forEach { (key, value) -> header(key, value) }
-                    header("Range", "bytes=$from-$to")
-                }.build()
-                val ok = runCatching {
-                    app.baseClient.newCall(request).execute().use { response ->
-                        if (!response.isSuccessful) return@use false
-                        val input = response.body.byteStream()
-                        var remaining = to - from + 1
-                        while (remaining > 0) {
-                            val read = input.read(buffer, 0, minOf(buffer.size.toLong(), remaining).toInt())
-                            if (read < 0) break
-                            out.write(buffer, 0, read)
-                            remaining -= read
-                        }
-                        remaining == 0L
-                    }
-                }.getOrDefault(false)
-                if (ok) {
-                    served = true
-                    break
+            val segment = fetchChunkSegment(entry, index, from, to)
+            if (segment == null) {
+                if (index == start / entry.chunkSize) {
+                    respond(out, 502, "Upstream Error", 0, null, null)
                 }
+                return
             }
-            if (!served) return
+            if (index == start / entry.chunkSize) {
+                respond(
+                    out,
+                    if (partial) 206 else 200,
+                    if (partial) "Partial Content" else "OK",
+                    end - start + 1,
+                    if (partial) "bytes $start-$end/${entry.size}" else null,
+                    "video/mp4",
+                )
+            }
+            out.write(segment)
+            out.flush()
             index++
         }
+    }
+
+    /**
+     * One legacy chunk segment, buffered whole (at most one chunk) so a
+     * failed candidate never leaves duplicated bytes in the stream.
+     * Handles candidates that ignore Range (200 = whole chunk, skip the
+     * prefix) and verifies the real start of a 206.
+     */
+    private fun fetchChunkSegment(
+        entry: Chunked,
+        index: Long,
+        from: Long,
+        to: Long,
+    ): ByteArray? {
+        val wanted = (to - from + 1).toInt()
+        for (url in entry.candidateUrls(index)) {
+            val segment = runCatching {
+                app.baseClient.newCall(
+                    upstreamRequest(url, entry.headers, "bytes=$from-$to")
+                ).execute().use { response ->
+                    if (!response.isSuccessful) return@use null
+                    val actualStart = if (response.code == 206) {
+                        response.header("Content-Range")
+                            ?.substringAfter("bytes ", "")?.substringBefore('-')
+                            ?.toLongOrNull() ?: return@use null
+                    } else {
+                        0L
+                    }
+                    if (actualStart > from) return@use null
+                    val input = response.body!!.byteStream()
+                    val buffer = ByteArray(64 * 1024)
+                    var toSkip = from - actualStart
+                    while (toSkip > 0) {
+                        val read = input.read(
+                            buffer, 0,
+                            minOf(buffer.size.toLong(), toSkip).toInt(),
+                        )
+                        if (read < 0) return@use null
+                        toSkip -= read
+                    }
+                    val collected = ByteArrayOutputStream(wanted)
+                    var remaining = wanted
+                    while (remaining > 0) {
+                        val read = input.read(
+                            buffer, 0, minOf(buffer.size, remaining),
+                        )
+                        if (read < 0) break
+                        collected.write(buffer, 0, read)
+                        remaining -= read
+                    }
+                    if (remaining == 0) collected.toByteArray() else null
+                }
+            }.getOrNull()
+            if (segment != null) return segment
+        }
+        return null
     }
 
     private fun respond(
