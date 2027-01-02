@@ -1,0 +1,753 @@
+package com.hinoesean.oploverz
+
+import com.lagradost.cloudstream3.HomePageList
+import com.lagradost.cloudstream3.HomePageResponse
+import com.lagradost.cloudstream3.LoadResponse
+import com.lagradost.cloudstream3.MainAPI
+import com.lagradost.cloudstream3.MainPageRequest
+import com.lagradost.cloudstream3.SearchResponse
+import com.lagradost.cloudstream3.SubtitleFile
+import com.lagradost.cloudstream3.TvType
+import com.lagradost.cloudstream3.app
+import com.lagradost.cloudstream3.mainPageOf
+import com.lagradost.cloudstream3.newAnimeSearchResponse
+import com.lagradost.cloudstream3.newEpisode
+import com.lagradost.cloudstream3.newHomePageResponse
+import com.lagradost.cloudstream3.newMovieLoadResponse
+import com.lagradost.cloudstream3.newMovieSearchResponse
+import com.lagradost.cloudstream3.newTvSeriesLoadResponse
+import com.lagradost.cloudstream3.utils.ExtractorLink
+import com.lagradost.cloudstream3.utils.ExtractorLinkType
+import com.lagradost.cloudstream3.utils.Qualities
+import com.lagradost.cloudstream3.utils.getQualityFromName
+import com.lagradost.cloudstream3.utils.loadExtractor
+import com.lagradost.cloudstream3.utils.newExtractorLink
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONObject
+import java.net.URLEncoder
+import java.security.MessageDigest
+import java.util.Collections
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+
+/**
+ * Oploverz (oploverz.xin) — anime/donghua/live-action sub Indo.
+ * Catalog/search/detail/episodes come from the site's own open JSON API
+ * (backapi.oploverz.ac/api: /series, /series?q=, /series?hot=true,
+ * /series/{slug}, /series/{slug}/episodes, /episodes — verified
+ * 2027-01-02). The API episode objects carry no stream/download URLs, so
+ * loadLinks reads the episode page on oploverz.xin, whose SSR payload
+ * lists streamUrl (Filedon embeds) and downloadUrl per format/quality
+ * (Filedon / Vikingfile). Filedon embeds are scraped for the signed
+ * direct mp4; Vikingfile sits behind a captcha and is skipped, never
+ * bypassed. Blogger/GoFile/PixelDrain handled if a title uses them.
+ * No adult filter (user choice 2027-01-02).
+ */
+class OploverzProvider : MainAPI() {
+    override var mainUrl = "https://oploverz.xin"
+    override var name = "Oploverz"
+    override val hasMainPage = true
+    override var lang = "id"
+    override val hasDownloadSupport = true
+    override val hasQuickSearch = true
+    override val supportedTypes =
+        setOf(TvType.Anime, TvType.AnimeMovie, TvType.TvSeries, TvType.Movie)
+
+    override val mainPage = mainPageOf(
+        "episodes" to "Episode Terbaru",
+        "hot" to "Sedang Hangat",
+        "series" to "Series Terbaru",
+    )
+
+    private val api = "https://backapi.oploverz.ac/api"
+    private val ua =
+        "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+
+    private suspend fun fetchText(url: String, referer: String? = null): String =
+        app.get(
+            url,
+            headers = mapOf(
+                "User-Agent" to ua,
+                "Accept" to "application/json,text/html;q=0.9,*/*;q=0.8",
+            ),
+            referer = referer,
+            timeout = 15L,
+        ).text
+
+    private suspend fun fetchJson(url: String): JSONObject? = try {
+        withTimeoutOrNull(15_000) { JSONObject(fetchText(url)) }
+    } catch (e: Exception) {
+        if (e is CancellationException) throw e
+        null
+    }
+
+    private fun posterOf(series: JSONObject): String? {
+        val raw = series.optString("poster").trim()
+        if (raw.isBlank() || raw == "null") return null
+        return when {
+            raw.startsWith("http") -> raw
+            raw.startsWith("/") -> "https://backapi.oploverz.ac$raw"
+            else -> "https://backapi.oploverz.ac/uploads/$raw"
+        }
+    }
+
+    private fun cardOf(series: JSONObject): SearchResponse? {
+        val slug = series.optString("slug").trim()
+        val title = series.optString("title").trim()
+        if (slug.isBlank() || title.length < 2) return null
+        val url = "$mainUrl/series/$slug"
+        val poster = posterOf(series)
+        val isMovie = series.optString("releaseType").equals("Movie", true)
+        return if (isMovie) {
+            newMovieSearchResponse(title, url, TvType.AnimeMovie) { posterUrl = poster }
+        } else {
+            newAnimeSearchResponse(title, url, TvType.Anime) { posterUrl = poster }
+        }
+    }
+
+    /** Fetch [pages] API pages in parallel, cards deduped by series slug. */
+    private suspend fun cardsFromApi(urlForPage: (Int) -> String, pages: IntRange): List<SearchResponse> =
+        coroutineScope {
+            val arrays = pages.map { page ->
+                async {
+                    fetchJson(urlForPage(page))?.optJSONArray("data") ?: JSONArray()
+                }
+            }.awaitAll()
+            val seen = mutableSetOf<String>()
+            val cards = mutableListOf<SearchResponse>()
+            for (array in arrays) {
+                for (i in 0 until array.length()) {
+                    val item = array.optJSONObject(i) ?: continue
+                    // /episodes items wrap the series; /series items are it.
+                    val series = item.optJSONObject("series") ?: item
+                    val card = cardOf(series) ?: continue
+                    if (seen.add(card.url)) cards.add(card)
+                }
+            }
+            cards
+        }
+
+    override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
+        val start = (page - 1) * 3 + 1
+        val pages = start..(start + 2)
+        val cards = try {
+            when (request.data) {
+                "episodes" -> cardsFromApi({ p -> "$api/episodes?page=$p" }, pages)
+                "hot" -> cardsFromApi({ p -> "$api/series?hot=true&page=$p" }, pages)
+                else -> cardsFromApi({ p -> "$api/series?page=$p" }, pages)
+            }
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            emptyList()
+        }
+        return newHomePageResponse(
+            listOf(HomePageList(request.name, cards)),
+            hasNext = cards.isNotEmpty(),
+        )
+    }
+
+    override suspend fun search(query: String): List<SearchResponse> {
+        val q = query.trim()
+        if (q.isEmpty()) return emptyList()
+        val encoded = URLEncoder.encode(q, "UTF-8")
+        return try {
+            cardsFromApi({ p -> "$api/series?q=$encoded&page=$p" }, 1..2)
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            emptyList()
+        }
+    }
+
+    override suspend fun quickSearch(query: String): List<SearchResponse> = search(query)
+
+    override suspend fun load(url: String): LoadResponse? {
+        val slug = url.substringAfter("/series/").substringBefore("/")
+            .substringBefore("?").trim()
+        if (slug.isBlank()) return null
+        val series = fetchJson("$api/series/$slug")?.optJSONObject("data") ?: return null
+        val title = series.optString("title").trim().ifBlank { return null }
+        val poster = posterOf(series)
+        val plot = series.optString("description").trim()
+            .takeIf { it.isNotBlank() && it != "null" }
+        val tags = series.optJSONArray("genres")?.let { genres ->
+            (0 until genres.length()).mapNotNull {
+                genres.optJSONObject(it)?.optString("name")?.trim()
+                    ?.takeIf { name -> name.isNotBlank() }
+            }
+        } ?: emptyList()
+        val year = Regex("""^(\d{4})""").find(series.optString("releaseDate"))
+            ?.groupValues?.get(1)?.toIntOrNull()
+        val isMovie = series.optString("releaseType").equals("Movie", true)
+
+        // Episodes come newest-first, 10 per page; take every page
+        // (capped) in parallel batches.
+        val first = fetchJson("$api/series/$slug/episodes?page=1")
+        val lastPage = (first?.optJSONObject("meta")?.optInt("lastPage") ?: 1)
+            .coerceIn(1, 40)
+        val episodeArrays = mutableListOf(first?.optJSONArray("data") ?: JSONArray())
+        if (lastPage > 1) {
+            coroutineScope {
+                val rest = (2..lastPage).map { p ->
+                    async {
+                        fetchJson("$api/series/$slug/episodes?page=$p")
+                            ?.optJSONArray("data") ?: JSONArray()
+                    }
+                }.awaitAll()
+                episodeArrays.addAll(rest)
+            }
+        }
+        val episodeNumbers = episodeArrays.flatMap { array ->
+            (0 until array.length()).mapNotNull {
+                array.optJSONObject(it)?.optString("episodeNumber")
+                    ?.trim()?.toIntOrNull()
+            }
+        }.distinct().sorted()
+
+        if (isMovie || episodeNumbers.size <= 1) {
+            val ep = episodeNumbers.firstOrNull() ?: 1
+            return newMovieLoadResponse(
+                title, url,
+                if (isMovie) TvType.AnimeMovie else TvType.Anime,
+                "$slug|$ep",
+            ) {
+                posterUrl = poster
+                this.plot = plot
+                this.year = year
+                this.tags = tags
+            }
+        }
+        val episodes = episodeNumbers.map { ep ->
+            newEpisode("$slug|$ep") {
+                episode = ep
+                name = "Episode $ep"
+            }
+        }
+        return newTvSeriesLoadResponse(title, url, TvType.Anime, episodes) {
+            posterUrl = poster
+            this.plot = plot
+            this.year = year
+            this.tags = tags
+        }
+    }
+
+    // ---- loadLinks: parallel hosts, validated emits, anti-mental ----
+
+    private data class Mirror(val url: String, val server: String, val quality: Int)
+
+    private class EmitState {
+        val emitted = AtomicInteger(0)
+        val firstAt = AtomicLong(0L)
+        val closed = AtomicBoolean(false)
+        private val seen: MutableSet<String> =
+            Collections.synchronizedSet(mutableSetOf<String>())
+        private val lock = Any()
+        val fallbacks: MutableList<ExtractorLink> =
+            Collections.synchronizedList(mutableListOf<ExtractorLink>())
+
+        fun addFallback(link: ExtractorLink) {
+            synchronized(fallbacks) {
+                if (fallbacks.none { it.url == link.url } && fallbacks.size < 12) {
+                    fallbacks.add(link)
+                }
+            }
+        }
+
+        fun emitFallbacks(callback: (ExtractorLink) -> Unit): Int {
+            var count = 0
+            for (link in synchronized(fallbacks) { fallbacks.toList() }.take(6)) {
+                if (tryEmit(link, callback)) count++
+            }
+            return count
+        }
+
+        fun tryEmit(link: ExtractorLink, callback: (ExtractorLink) -> Unit): Boolean {
+            synchronized(lock) {
+                if (closed.get()) return false
+                if (!seen.add(link.url)) return false
+                callback(link)
+                if (emitted.incrementAndGet() == 1) {
+                    firstAt.set(System.currentTimeMillis())
+                }
+                return true
+            }
+        }
+    }
+
+    private suspend fun isAlive(url: String, headers: Map<String, String>): Boolean {
+        if (!url.startsWith("http")) return false
+        return try {
+            withTimeoutOrNull(6_000) {
+                val merged = LinkedHashMap(headers)
+                if (merged.keys.none { it.equals("User-Agent", true) }) {
+                    merged["User-Agent"] = ua
+                }
+                merged["Range"] = "bytes=0-1023"
+                val res = app.get(url, headers = merged, timeout = 6L)
+                if (res.code != 200 && res.code != 206) {
+                    false
+                } else {
+                    val contentType = (res.headers["Content-Type"]
+                        ?: res.headers["content-type"]).orEmpty().lowercase()
+                    !contentType.contains("text/html")
+                }
+            } ?: false
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            false
+        }
+    }
+
+    private suspend fun emitValidated(
+        link: ExtractorLink,
+        state: EmitState,
+        callback: (ExtractorLink) -> Unit,
+    ): Boolean {
+        if (state.closed.get()) return false
+        return if (isAlive(link.url, link.headers)) {
+            state.tryEmit(link, callback)
+        } else {
+            state.addFallback(link)
+            false
+        }
+    }
+
+    override suspend fun loadLinks(
+        data: String,
+        isCasting: Boolean,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit,
+    ): Boolean {
+        val slug = data.substringBefore("|").trim()
+        val episode = data.substringAfter("|", "1").trim().ifBlank { "1" }
+        if (slug.isBlank()) return false
+        val pageUrl = "$mainUrl/series/$slug/episode/$episode"
+        val html = try {
+            withTimeoutOrNull(15_000) { fetchText(pageUrl) } ?: return false
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            return false
+        }
+        val mirrors = collectMirrors(html)
+        if (mirrors.isEmpty()) return false
+        return runMirrors(mirrors, pageUrl, subtitleCallback, callback)
+    }
+
+    /** Host URLs from the episode page SSR payload (stream + download). */
+    private fun collectMirrors(html: String): List<Mirror> {
+        val unescaped = html
+            .replace("\\u003d", "=").replace("\\u0026", "&")
+            .replace("\\/", "/").replace("&quot;", "\"").replace("&amp;", "&")
+        val mirrors = mutableListOf<Mirror>()
+        val seen = mutableSetOf<String>()
+        fun add(url: String, server: String) {
+            val clean = url.trim().trimEnd('"', ',', ']', ')')
+            if (!clean.startsWith("http") || !seen.add(clean)) return
+            // Vikingfile download is captcha-gated; safelinks skipped.
+            if (listOf(
+                    "vikingfile.com", "vik1ngf1le", "sfe.ad", "sfl.gl",
+                    "ouo.io", "ouo.press", "shrinkme", "linkvertise",
+                ).any { clean.contains(it, true) }
+            ) return
+            mirrors.add(Mirror(clean, server, getQualityFromName(clean)))
+        }
+        // streamUrl entries: {"source":"Nonton Online 720p","url":"..."}
+        Regex(""""source"\s*:\s*"([^"]+)"\s*,\s*"url"\s*:\s*"(https?://[^"]+)"""")
+            .findAll(unescaped).forEach { add(it.groupValues[2], it.groupValues[1]) }
+        // download_links entries: {"host":"FILEDON","url":"..."} with the
+        // quality in the enclosing resolutions block; approximate quality
+        // from the nearest preceding "quality":"NNNp".
+        Regex(""""host"\s*:\s*"([^"]+)"\s*,\s*"url"\s*:\s*"(https?://[^"]+)"""")
+            .findAll(unescaped).forEach { match ->
+                val before = unescaped.substring(
+                    maxOf(0, match.range.first - 200), match.range.first,
+                )
+                val quality = Regex(""""quality"\s*:\s*"(\d{3,4}p)"""")
+                    .findAll(before).lastOrNull()?.groupValues?.get(1).orEmpty()
+                val host = match.groupValues[1].lowercase()
+                    .replaceFirstChar { it.uppercase() }
+                add(match.groupValues[2], "$host $quality".trim())
+            }
+        // Any other known host URL on the page (Blogger/GoFile/PixelDrain).
+        Regex("""https?://[^\s"'<>\\]+""").findAll(unescaped).forEach { match ->
+            val url = match.value
+            when {
+                url.contains("blogger.com/video.g") -> add(url, "Blogger")
+                url.contains("gofile.io/d/") -> add(url, "GoFile")
+                url.contains("pixeldrain.com/") -> add(url, "PixelDrain")
+                url.contains("filedon.co/") -> add(url, "Filedon")
+            }
+        }
+        return mirrors
+    }
+
+    private suspend fun runMirrors(
+        mirrors: List<Mirror>,
+        pageUrl: String,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit,
+    ): Boolean {
+        val state = EmitState()
+        val safeSubtitles: (SubtitleFile) -> Unit = { sub ->
+            if (!state.closed.get()) subtitleCallback(sub)
+        }
+        return try {
+            fun priority(url: String): Int = when {
+                url.contains("filedon.co") -> 0
+                url.contains("blogger.com") || url.contains("pixeldrain.com") -> 1
+                url.contains("gofile.io") -> 2
+                else -> 3
+            }
+            val ordered = mirrors.sortedBy { priority(it.url) }
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            val semaphore = Semaphore(8)
+            val jobs = ordered.map { mirror ->
+                scope.launch {
+                    try {
+                        semaphore.withPermit {
+                            withTimeoutOrNull(25_000) {
+                                emitMirror(
+                                    mirror, pageUrl, state, safeSubtitles, callback,
+                                )
+                            }
+                        }
+                    } catch (e: Exception) {
+                        if (e is CancellationException) throw e
+                    }
+                }
+            }
+            val startedAt = System.currentTimeMillis()
+            val deadline = startedAt + 32_000
+            while (jobs.any { it.isActive } && System.currentTimeMillis() < deadline) {
+                val now = System.currentTimeMillis()
+                val first = state.firstAt.get()
+                if (first > 0L && now - first > 4_000) break
+                if (first == 0L && now - startedAt > 12_000 &&
+                    state.fallbacks.isNotEmpty()
+                ) {
+                    state.emitFallbacks(callback)
+                    break
+                }
+                delay(150)
+            }
+            if (state.emitted.get() == 0) state.emitFallbacks(callback)
+            state.closed.set(true)
+            jobs.forEach { it.cancel() }
+            state.emitted.get() > 0
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            state.closed.set(true)
+            state.emitted.get() > 0
+        }
+    }
+
+    private suspend fun emitMirror(
+        mirror: Mirror,
+        pageUrl: String,
+        state: EmitState,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit,
+    ): Boolean {
+        val url = mirror.url
+        return try {
+            when {
+                url.contains("filedon.co") ->
+                    emitFiledon(url, pageUrl, mirror, state, callback) ||
+                        loadExtractorSafe(url, pageUrl, mirror, state, subtitleCallback, callback)
+
+                url.contains("blogger.com/video.g") ->
+                    emitBlogger(url, pageUrl, mirror, state, callback) ||
+                        loadExtractorSafe(url, pageUrl, mirror, state, subtitleCallback, callback)
+
+                url.contains("gofile.io/d/") ->
+                    emitGoFile(url, state, callback) ||
+                        loadExtractorSafe(url, pageUrl, mirror, state, subtitleCallback, callback)
+
+                Regex("""pixeldrain\.com/(?:u|api/file)/([A-Za-z0-9]+)""")
+                    .containsMatchIn(url) -> {
+                    val id = Regex("""pixeldrain\.com/(?:u|api/file)/([A-Za-z0-9]+)""")
+                        .find(url)!!.groupValues[1]
+                    emitValidated(
+                        newExtractorLink(
+                            source = name,
+                            name = "${mirror.server} PixelDrain",
+                            url = "https://pixeldrain.com/api/file/$id?download",
+                            type = ExtractorLinkType.VIDEO,
+                        ) {
+                            quality = mirror.quality
+                            headers = mapOf("User-Agent" to ua)
+                        },
+                        state, callback,
+                    )
+                }
+
+                else -> loadExtractorSafe(
+                    url, pageUrl, mirror, state, subtitleCallback, callback,
+                )
+            }
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            false
+        }
+    }
+
+    private suspend fun loadExtractorSafe(
+        url: String,
+        pageUrl: String,
+        mirror: Mirror,
+        state: EmitState,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit,
+    ): Boolean {
+        var any = false
+        val wrapped: (ExtractorLink) -> Unit = { link ->
+            if (!state.closed.get()) {
+                val renamed = newExtractorLink(
+                    source = name,
+                    name = if (link.name.isBlank()) mirror.server
+                    else "${mirror.server} ${link.name}",
+                    url = link.url,
+                    type = link.type,
+                ) {
+                    quality = if (link.quality != Qualities.Unknown.value) {
+                        link.quality
+                    } else {
+                        mirror.quality
+                    }
+                    headers = link.headers
+                    referer = link.referer
+                }
+                if (state.tryEmit(renamed, callback)) any = true
+            }
+        }
+        return try {
+            withTimeoutOrNull(15_000) {
+                loadExtractor(url, pageUrl, subtitleCallback, wrapped)
+            } ?: false
+            any
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            any
+        }
+    }
+
+    /**
+     * Filedon embed/view pages embed a signed direct mp4 URL
+     * (cloudflarestorage, ~1h expiry) in the page payload — verified
+     * 2027-01-02 on Zombie ep1 480p/720p.
+     */
+    private suspend fun emitFiledon(
+        url: String,
+        pageUrl: String,
+        mirror: Mirror,
+        state: EmitState,
+        callback: (ExtractorLink) -> Unit,
+    ): Boolean {
+        val id = Regex("""filedon\.co/(?:embed|view)/([A-Za-z0-9]+)""")
+            .find(url)?.groupValues?.get(1) ?: return false
+        val text = try {
+            withTimeoutOrNull(12_000) {
+                fetchText("https://filedon.co/embed/$id", referer = pageUrl)
+            } ?: return false
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            return false
+        }
+        val unescaped = text
+            .replace("\\u003d", "=").replace("\\u0026", "&")
+            .replace("\\/", "/").replace("&quot;", "\"").replace("&amp;", "&")
+        val streams = Regex("""https?://[^\s"'<>\\]+\.(?:mp4|mkv|m3u8)(?:\?[^\s"'<>\\]*)?""")
+            .findAll(unescaped).map { it.value.trimEnd('"', ',', ']') }
+            .distinct().toList()
+        var any = false
+        for (streamUrl in streams.take(3)) {
+            val quality = getQualityFromName(streamUrl).takeIf {
+                it != Qualities.Unknown.value
+            } ?: mirror.quality
+            val emitted = emitValidated(
+                newExtractorLink(
+                    source = name,
+                    name = "Filedon ${mirror.server}".trim(),
+                    url = streamUrl,
+                    type = if (streamUrl.contains(".m3u8", true)) {
+                        ExtractorLinkType.M3U8
+                    } else {
+                        ExtractorLinkType.VIDEO
+                    },
+                ) {
+                    this.quality = quality
+                    headers = mapOf("User-Agent" to ua)
+                },
+                state, callback,
+            )
+            any = emitted || any
+        }
+        return any
+    }
+
+    /** Own Blogger extractor (googlevideo videoplayback, itag 18/22). */
+    private suspend fun emitBlogger(
+        url: String,
+        pageUrl: String,
+        mirror: Mirror,
+        state: EmitState,
+        callback: (ExtractorLink) -> Unit,
+    ): Boolean {
+        val text = try {
+            withTimeoutOrNull(10_000) { fetchText(url, referer = pageUrl) }
+                ?: return false
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            return false
+        }
+        val unescaped = text
+            .replace("\\u003d", "=").replace("\\u0026", "&")
+            .replace("\\/", "/").replace("&quot;", "\"").replace("&amp;", "&")
+        val urls = Regex(
+            "https" + """?://[^\s"'<>\\]*googlevideo\.com/videoplayback[^\s"'<>\\]*"""
+        ).findAll(unescaped).map { it.value.trimEnd('"', ',', ']') }
+            .filter { it.contains("itag=") }
+            .distinct()
+            .sortedByDescending {
+                when (Regex("""itag=(\d+)""").find(it)?.groupValues?.get(1)) {
+                    "22", "37", "59" -> 720
+                    "18", "34", "43" -> 360
+                    else -> 0
+                }
+            }.toList()
+        var any = false
+        for (streamUrl in urls.take(4)) {
+            val itagQuality = when (
+                Regex("""itag=(\d+)""").find(streamUrl)?.groupValues?.get(1)
+            ) {
+                "22", "37", "59" -> Qualities.P720.value
+                "18", "34", "43" -> Qualities.P360.value
+                else -> mirror.quality
+            }
+            val emitted = state.tryEmit(
+                newExtractorLink(
+                    source = name,
+                    name = "${mirror.server} Blogger",
+                    url = streamUrl,
+                    type = ExtractorLinkType.VIDEO,
+                ) {
+                    referer = url
+                    quality = itagQuality
+                    headers = mapOf("User-Agent" to ua)
+                },
+                callback,
+            )
+            any = emitted || any
+        }
+        return any
+    }
+
+    /** GoFile folder -> direct links via guest token flow (Alqanime pattern). */
+    private suspend fun emitGoFile(
+        href: String,
+        state: EmitState,
+        callback: (ExtractorLink) -> Unit,
+    ): Boolean {
+        val code = Regex("""gofile\.io/d/([A-Za-z0-9]+)""").find(href)
+            ?.groupValues?.get(1) ?: return false
+        return try {
+            val token = goFileGuestToken() ?: return false
+            val window = System.currentTimeMillis() / 1000 / 14400
+            val websiteToken = sha256Hex("$ua::en-US::$token::$window::12af056dacea0b")
+            val text = app.get(
+                "https://api.gofile.io/contents/$code?cache=true",
+                headers = mapOf(
+                    "User-Agent" to ua,
+                    "X-BL" to "en-US",
+                    "Authorization" to "Bearer $token",
+                    "X-Website-Token" to websiteToken,
+                ),
+                timeout = 15L,
+            ).text
+            val children = JSONObject(text).optJSONObject("data")
+                ?.optJSONObject("children") ?: return false
+            var any = false
+            for (key in children.keys()) {
+                val file = children.optJSONObject(key) ?: continue
+                if (file.optString("type") != "file") continue
+                val fileName = file.optString("name")
+                val link = file.optString("link")
+                if (!link.startsWith("http")) continue
+                if (listOf(".mp4", ".mkv", ".webm", ".m3u8")
+                        .none { fileName.contains(it, true) }
+                ) continue
+                val emitted = state.tryEmit(
+                    newExtractorLink(
+                        source = name,
+                        name = "GoFile",
+                        url = link,
+                        type = if (fileName.contains(".m3u8", true)) {
+                            ExtractorLinkType.M3U8
+                        } else {
+                            ExtractorLinkType.VIDEO
+                        },
+                    ) {
+                        quality = getQualityFromName(fileName)
+                        headers = mapOf(
+                            "User-Agent" to ua,
+                            "Cookie" to "accountToken=$token",
+                        )
+                    },
+                    callback,
+                )
+                any = emitted || any
+            }
+            any
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            false
+        }
+    }
+
+    private suspend fun goFileGuestToken(): String? {
+        synchronized(goFileTokenLock) {
+            val cached = goFileToken
+            if (cached != null &&
+                System.currentTimeMillis() - goFileTokenAt < 6 * 60 * 60 * 1000L
+            ) {
+                return cached
+            }
+        }
+        val text = app.post(
+            "https://api.gofile.io/accounts",
+            headers = mapOf("User-Agent" to ua, "X-BL" to "en-US"),
+            requestBody = ByteArray(0).toRequestBody(null),
+            timeout = 15L,
+        ).text
+        val token = JSONObject(text).optJSONObject("data")
+            ?.optString("token")?.takeIf { it.isNotBlank() } ?: return null
+        synchronized(goFileTokenLock) {
+            goFileToken = token
+            goFileTokenAt = System.currentTimeMillis()
+        }
+        return token
+    }
+
+    private fun sha256Hex(input: String): String =
+        MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+
+    private companion object {
+        val goFileTokenLock = Any()
+        var goFileToken: String? = null
+        var goFileTokenAt: Long = 0L
+    }
+}
