@@ -25,19 +25,24 @@ import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.loadExtractor
 import com.lagradost.cloudstream3.utils.newExtractorLink
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeoutOrNull
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
+import java.net.HttpURLConnection
+import java.net.URL
 import java.net.URLEncoder
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Otakudesu - anime sub Indo, classic WordPress theme.
@@ -82,11 +87,11 @@ class OtakudesuProvider : MainAPI() {
     private fun isPlaceholder(text: String): Boolean =
         text.contains("tidak ditemukan", true) || text.contains("segera hadir", true)
 
-    private suspend fun fetch(url: String): Document {
+    private suspend fun fetch(url: String, timeout: Long = 15L): Document {
         val res = app.get(
             url,
             headers = mapOf("User-Agent" to ua, "Referer" to "$mainUrl/"),
-            timeout = 15L,
+            timeout = timeout,
         )
         return Jsoup.parse(res.text, url)
     }
@@ -271,88 +276,198 @@ class OtakudesuProvider : MainAPI() {
         }
     }
 
+    /** Validation tier for a candidate stream URL. */
+    private enum class Tier { GOOD, UNKNOWN, DEAD }
+
+    /**
+     * Collects candidate links instead of emitting on sight: the
+     * player gets them best-first in one flush when loadLinks
+     * returns, and links that merely timed out during validation
+     * (UNKNOWN) are only emitted when nothing validated GOOD.
+     * Clearly dead links (403/404/HTML challenge) never emit.
+     */
+    private class Collector(private val callback: (ExtractorLink) -> Unit) {
+        val seen: MutableSet<String> =
+            Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
+        private val good =
+            Collections.synchronizedList(mutableListOf<Pair<Int, ExtractorLink>>())
+        private val fallback =
+            Collections.synchronizedList(mutableListOf<Pair<Int, ExtractorLink>>())
+        @Volatile var closed = false
+        val firstGoodAt = AtomicLong(0)
+
+        fun goodCount(): Int = good.size
+        fun isEmpty(): Boolean = good.isEmpty() && fallback.isEmpty()
+
+        fun offer(link: ExtractorLink, tier: Tier, score: Int) {
+            if (closed || tier == Tier.DEAD) return
+            if (!seen.add("link:" + link.url)) return
+            if (tier == Tier.GOOD) {
+                good.add(score to link)
+                firstGoodAt.compareAndSet(0, System.currentTimeMillis())
+            } else {
+                fallback.add(score to link)
+            }
+        }
+
+        fun flush(): Int {
+            closed = true
+            val chosen = synchronized(good) { good.toList() }
+                .sortedByDescending { it.first }.map { it.second }
+                .ifEmpty {
+                    synchronized(fallback) { fallback.toList() }
+                        .sortedByDescending { it.first }.take(2).map { it.second }
+                }
+            var emitted = 0
+            for (link in chosen) {
+                runCatching { callback(link); emitted++ }
+            }
+            return emitted
+        }
+    }
+
+    private fun qualityScore(quality: Int): Int = when (quality) {
+        720 -> 100
+        480 -> 90
+        1080 -> 85
+        360 -> 70
+        Qualities.Unknown.value -> 60
+        else -> 65
+    }
+
+    private fun hostScore(text: String): Int {
+        val t = text.lowercase()
+        return when {
+            "desustream" in t || "moedesu" in t || "odvip" in t ||
+                "updesu" in t || "desudesu" in t -> 30
+            "pixeldrain" in t -> 25
+            "acefile" in t -> 20
+            "vidhide" in t || "filemoon" in t || "streamwish" in t ||
+                "odvidhide" in t -> 15
+            "mediafire" in t -> 10
+            else -> 5
+        }
+    }
+
     override suspend fun loadLinks(
         data: String,
         isCasting: Boolean,
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit,
     ): Boolean {
-        val doc = runCatching { fetch(data) }.getOrNull() ?: return false
-        val seen = Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
-        val emittedCount = AtomicInteger(0)
-        // Emit as soon as a host resolves; dedupe by final URL.
-        val safeCallback: (ExtractorLink) -> Unit = { link ->
-            if (seen.add("link:" + link.url)) {
-                emittedCount.incrementAndGet()
-                runCatching { callback(link) }
-            }
+        val doc = runCatching { fetch(data, timeout = 8L) }.getOrNull() ?: return false
+        val collector = Collector(callback)
+        val safeSubtitles: (SubtitleFile) -> Unit = { sub ->
+            if (!collector.closed) runCatching { subtitleCallback(sub) }
         }
-
-        // Phase 1 (streaming): default iframe + mirrors, all hosts in
-        // parallel with per-host timeouts, capped overall so one dead
-        // host can never stall playback for minutes.
-        val iframeSrcs = doc
-            .select("div.responsive-embed-stream iframe[src], iframe[src]")
-            .map { resolveUrl(it.attr("src")) }
-            .filter { it.isNotBlank() && !it.startsWith(mainUrl) && !isCaptchaHost(it) }
-            .distinct()
-        withTimeoutOrNull(20_000L) {
-            coroutineScope {
-                val iframeJob = async {
+        try {
+            // Phase 1 (streaming): default iframe + mirrors in
+            // parallel, but return as soon as enough validated links
+            // exist. Straggler hosts are cancelled, never awaited:
+            // blocking network calls ignore coroutine cancellation,
+            // so joining them was what kept the spinner alive.
+            val iframeSrcs = doc
+                .select("div.responsive-embed-stream iframe[src], iframe[src]")
+                .map { resolveUrl(it.attr("src")) }
+                .filter { it.isNotBlank() && !it.startsWith(mainUrl) && !isCaptchaHost(it) }
+                .distinct()
+                .take(3)
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            val jobs = mutableListOf<Job>()
+            if (iframeSrcs.isNotEmpty()) {
+                jobs += scope.launch {
                     iframeSrcs.amap { src ->
-                        if (seen.add("src:$src")) {
+                        if (collector.seen.add("src:$src")) {
                             guard {
                                 emitLink(
                                     src, "$mainUrl/", Qualities.Unknown.value,
-                                    subtitleCallback, safeCallback,
+                                    safeSubtitles, collector,
                                 )
                             }
                         }
                     }
                 }
-                val mirrorJob = async {
-                    guard { loadMirrors(doc, data, seen, subtitleCallback, safeCallback) }
-                }
-                iframeJob.await()
-                mirrorJob.await()
             }
-        }
+            jobs += scope.launch {
+                guard { loadMirrors(doc, data, collector, safeSubtitles) }
+            }
+            awaitLinks(jobs, collector, capMs = 9_000L, target = 3, graceMs = 2_000L)
+            jobs.forEach { it.cancel() }
 
-        // Phase 2 (download hosts) only as fallback: resolving every
-        // shortlink/file host on every episode was the main cause of
-        // the multi-minute loading. Skipped when streaming already
-        // produced at least two validated links.
-        if (emittedCount.get() < 2) {
-            val anchors = mutableListOf<Pair<String, Int>>()
-            for (li in doc.select("div.download li")) {
-                val quality = Regex("(\\d{3,4})[pP]")
-                    .find(li.select("strong").text())
-                    ?.groupValues?.get(1)?.toIntOrNull() ?: Qualities.Unknown.value
-                for (anchor in li.select("a[href]")) {
-                    val href = resolveUrl(anchor.attr("href"))
-                    if (!href.startsWith("http") ||
-                        href.contains("javascript", true)
-                    ) continue
-                    anchors.add(href to quality)
-                }
-            }
-            val tasks = anchors.distinctBy { it.first }
-                .sortedByDescending { it.second }
-                .take(24)
-            val gate = Semaphore(8)
-            withTimeoutOrNull(20_000L) {
-                tasks.amap { (href, quality) ->
-                    gate.withPermit {
-                        guard {
-                            resolveDownload(
-                                href, quality, seen, subtitleCallback, safeCallback,
-                            )
-                        }
+            // Phase 2 (download hosts) only when streaming produced
+            // nothing at all. With any mirror link present the slow
+            // shortlink/file-host chain is skipped entirely.
+            if (collector.isEmpty()) {
+                val anchors = mutableListOf<Pair<String, Int>>()
+                for (li in doc.select("div.download li")) {
+                    val quality = Regex("(\\d{3,4})[pP]")
+                        .find(li.select("strong").text())
+                        ?.groupValues?.get(1)?.toIntOrNull()
+                        ?: Qualities.Unknown.value
+                    for (anchor in li.select("a[href]")) {
+                        val href = resolveUrl(anchor.attr("href"))
+                        if (!href.startsWith("http") ||
+                            href.contains("javascript", true)
+                        ) continue
+                        anchors.add(href to quality)
                     }
                 }
+                val tasks = anchors.distinctBy { it.first }
+                    .sortedByDescending {
+                        hostScore(it.first) * 10 + qualityScore(it.second)
+                    }
+                    .take(10)
+                if (tasks.isNotEmpty()) {
+                    val gate = Semaphore(6)
+                    val downloadJob = scope.launch {
+                        tasks.amap { (href, quality) ->
+                            gate.withPermit {
+                                guard {
+                                    resolveDownload(
+                                        href, quality, collector, safeSubtitles,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    awaitLinks(
+                        listOf(downloadJob), collector,
+                        capMs = 8_000L, target = 2, graceMs = 800L,
+                    )
+                    downloadJob.cancel()
+                }
             }
+        } catch (e: CancellationException) {
+            collector.flush()
+            throw e
+        } catch (e: Exception) {
+            // Fall through and emit whatever was collected.
         }
-        return emittedCount.get() > 0
+        return collector.flush() > 0
+    }
+
+    /**
+     * Wait only until enough GOOD links exist (plus a short grace
+     * window for a better one), the cap expires, or every job ends.
+     */
+    private suspend fun awaitLinks(
+        jobs: List<Job>,
+        collector: Collector,
+        capMs: Long,
+        target: Int,
+        graceMs: Long,
+    ) {
+        val start = System.currentTimeMillis()
+        while (true) {
+            val now = System.currentTimeMillis()
+            val good = collector.goodCount()
+            if (good >= target) break
+            val first = collector.firstGoodAt.get()
+            if (good >= 1 && first > 0 && now - first >= graceMs) break
+            if (now - start >= capMs) break
+            if (jobs.all { it.isCompleted }) break
+            delay(100)
+        }
     }
 
     /** Run one host task; a dead host must never crash loadLinks. */
@@ -369,9 +484,8 @@ class OtakudesuProvider : MainAPI() {
     private suspend fun resolveDownload(
         href: String,
         quality: Int,
-        seen: MutableSet<String>,
+        collector: Collector,
         subtitleCallback: (SubtitleFile) -> Unit,
-        callback: (ExtractorLink) -> Unit,
     ) {
         // Download anchors are often shortlinks; resolve the redirect
         // first, then apply the captcha-host check. Captcha/safelink
@@ -380,25 +494,24 @@ class OtakudesuProvider : MainAPI() {
             app.get(
                 href,
                 headers = mapOf("User-Agent" to ua, "Referer" to "$mainUrl/"),
-                timeout = 8L,
+                timeout = 4L,
             ).url
         }.getOrNull()?.takeIf { it.isNotBlank() } ?: href
         if (target.startsWith(mainUrl) || isCaptchaHost(target)) return
-        if (!seen.add("src:$target")) return
+        if (!collector.seen.add("src:$target")) return
         if (target.contains("acefile" + ".co")) {
             Regex("(?:/f/|/file/)(\\w+)").find(target)?.let {
                 target = "https://acefile" + ".co/player/${it.groupValues[1]}"
             }
         }
-        emitLink(target, "$mainUrl/", quality, subtitleCallback, callback)
+        emitLink(target, "$mainUrl/", quality, subtitleCallback, collector)
     }
 
     private suspend fun loadMirrors(
         doc: Document,
         pageUrl: String,
-        seen: MutableSet<String>,
+        collector: Collector,
         subtitleCallback: (SubtitleFile) -> Unit,
-        callback: (ExtractorLink) -> Unit,
     ) {
         val mirrors = doc.select(
             "div.mirrorstream > ul > li a[data-content], div.mirrorstream a[data-content]"
@@ -436,7 +549,7 @@ class OtakudesuProvider : MainAPI() {
                 ajaxUrl,
                 data = mapOf("action" to nonceAction),
                 headers = headers,
-                timeout = 10L,
+                timeout = 5L,
             ).text
         }.getOrNull() ?: return
         val nonce = Regex(""""data"\s*:\s*"([^"]+)"""").find(nonceText)
@@ -444,8 +557,13 @@ class OtakudesuProvider : MainAPI() {
             ?: nonceText.trim().takeIf { it.length in 8..64 && !it.contains("<") }
             ?: return
 
-        data class MirrorTask(val id: String, val i: String, val q: String, val quality: Int)
+        data class MirrorTask(
+            val id: String, val i: String, val q: String,
+            val quality: Int, val label: String,
+        )
 
+        // Fast/reliable hosts first, 720p preferred over 1080p (heavy
+        // and more often dead); only the best few mirrors are tried.
         val tasks = mirrors.mapNotNull { anchor ->
             val label = anchor.text().trim()
             if (label.contains("mega", true) || isCaptchaHost(label)) {
@@ -462,16 +580,18 @@ class OtakudesuProvider : MainAPI() {
                 ?.groupValues?.get(1)?.trim() ?: return@mapNotNull null
             val quality = Regex("(\\d{3,4})").find(q)?.groupValues?.get(1)?.toIntOrNull()
                 ?: Qualities.Unknown.value
-            MirrorTask(id, i, q, quality)
-        }.sortedByDescending { it.quality }.take(16)
+            MirrorTask(id, i, q, quality, label)
+        }.sortedByDescending {
+            hostScore(it.label) * 10 + qualityScore(it.quality)
+        }.take(10)
 
-        // Resolve every mirror concurrently (bounded), emit each link
-        // the moment its host answers instead of serially awaiting
-        // dead hosts one by one.
-        val gate = Semaphore(6)
+        // All chosen mirrors resolve concurrently; awaitLinks stops
+        // waiting once enough validated links exist.
+        val gate = Semaphore(10)
         tasks.amap { task ->
             gate.withPermit {
                 guard {
+                    if (collector.closed) return@guard
                     val embedText = runCatching {
                         app.post(
                             ajaxUrl,
@@ -480,7 +600,7 @@ class OtakudesuProvider : MainAPI() {
                                 "nonce" to nonce, "action" to embedAction,
                             ),
                             headers = headers,
-                            timeout = 8L,
+                            timeout = 5L,
                         ).text
                     }.getOrNull() ?: return@guard
                     val encoded = Regex(""""data"\s*:\s*"([^"]+)"""").find(embedText)
@@ -498,26 +618,121 @@ class OtakudesuProvider : MainAPI() {
                             ?.groupValues?.get(1)?.let { resolveUrl(it) }
                         ?: return@guard
                     if (src.isBlank() || src.startsWith(mainUrl) ||
-                        isCaptchaHost(src) || !seen.add("src:$src")
+                        isCaptchaHost(src) || !collector.seen.add("src:$src")
                     ) return@guard
-                    emitLink(src, "$mainUrl/", task.quality, subtitleCallback, callback)
+                    emitLink(src, "$mainUrl/", task.quality, subtitleCallback, collector)
                 }
             }
         }
     }
 
     /**
-     * Cheap liveness check: drop links that are clearly dead
-     * (403/404/etc. — these surface in the player as
-     * ERROR_CODE_IO_BAD_HTTP_STATUS). Inconclusive results (timeout,
-     * 405, 5xx) keep the link.
+     * Strict liveness check with the exact headers the player will
+     * send: a small range GET (never a full download), status and
+     * body sniffed. 200/206 with a real playlist/video signature is
+     * GOOD; error statuses and HTML/JSON challenge pages are DEAD;
+     * timeouts/5xx are UNKNOWN and only used as last-resort fallback.
+     * The old HEAD check kept timeout/405/5xx links, which then
+     * failed in the player as ERROR_CODE_IO_BAD_HTTP_STATUS.
      */
-    private suspend fun isAlive(url: String, headers: Map<String, String>): Boolean {
-        val merged = headers + ("User-Agent" to (headers["User-Agent"] ?: ua))
-        val code = runCatching {
-            app.head(url, headers = merged, timeout = 5L).code
-        }.getOrNull() ?: return true
-        return code !in setOf(400, 401, 403, 404, 410, 451)
+    private fun validate(url: String, headers: Map<String, String>): Tier {
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 3_000
+                readTimeout = 3_000
+                instanceFollowRedirects = true
+                requestMethod = "GET"
+                setRequestProperty("Range", "bytes=0-2047")
+                for ((key, value) in headers) {
+                    if (!key.equals("host", true) &&
+                        !key.equals("content-length", true) &&
+                        !key.equals("range", true)
+                    ) {
+                        setRequestProperty(key, value)
+                    }
+                }
+                if (headers.keys.none { it.equals("user-agent", true) }) {
+                    setRequestProperty("User-Agent", ua)
+                }
+            }
+            when (val code = conn.responseCode) {
+                200, 206 -> {
+                    val type = conn.contentType?.lowercase().orEmpty()
+                    val buffer = ByteArray(2048)
+                    var read = 0
+                    conn.inputStream.use { stream ->
+                        while (read < buffer.size) {
+                            val n = stream.read(buffer, read, buffer.size - read)
+                            if (n <= 0) break
+                            read += n
+                        }
+                    }
+                    val head = String(buffer, 0, read, Charsets.ISO_8859_1)
+                    val isM3u8 = url.contains(".m3u8", true) ||
+                        type.contains("mpegurl")
+                    when {
+                        isM3u8 ->
+                            if (head.contains("#EXTM3U")) Tier.GOOD else Tier.DEAD
+                        type.contains("text/html") ||
+                            head.contains("<html", true) ||
+                            head.trimStart().startsWith("<!DOCTYPE", true) ->
+                            Tier.DEAD
+                        head.length >= 8 && head.substring(4, 8) == "ftyp" ->
+                            Tier.GOOD
+                        type.startsWith("video/") ||
+                            type.contains("octet-stream") -> Tier.GOOD
+                        type.contains("application/json") -> Tier.DEAD
+                        else -> Tier.UNKNOWN
+                    }
+                }
+                400, 401, 403, 404, 410, 451 -> Tier.DEAD
+                else -> Tier.UNKNOWN
+            }
+        } catch (e: Exception) {
+            Tier.UNKNOWN
+        } finally {
+            runCatching { conn?.disconnect() }
+        }
+    }
+
+    /**
+     * Build the final link with the same UA/referer the player will
+     * send (extractor links often lack a UA, so the player used its
+     * own and CDNs answered 403), validate it, and hand it to the
+     * collector with its tier and score.
+     */
+    private fun offerValidated(
+        collector: Collector,
+        source: String,
+        linkName: String,
+        url: String,
+        type: ExtractorLinkType,
+        referer: String?,
+        quality: Int,
+        linkHeaders: Map<String, String>,
+        extractorData: String?,
+    ) {
+        if (collector.closed) return
+        val headers = if (linkHeaders.keys.any { it.equals("user-agent", true) }) {
+            linkHeaders
+        } else {
+            linkHeaders + ("User-Agent" to ua)
+        }
+        val checkHeaders = headers +
+            (referer?.takeIf { it.isNotBlank() }
+                ?.let { mapOf("Referer" to it) } ?: emptyMap())
+        val tier = validate(url, checkHeaders)
+        val link = newExtractorLink(source, linkName, url, type) {
+            this.referer = referer
+            this.quality = quality
+            this.headers = headers
+            this.extractorData = extractorData
+        }
+        collector.offer(
+            link, tier,
+            qualityScore(quality) + hostScore("$linkName $url"),
+        )
     }
 
     private suspend fun emitLink(
@@ -525,54 +740,34 @@ class OtakudesuProvider : MainAPI() {
         referer: String,
         quality: Int,
         subtitleCallback: (SubtitleFile) -> Unit,
-        callback: (ExtractorLink) -> Unit,
-    ): Boolean {
-        if (isCaptchaHost(url)) return false
+        collector: Collector,
+    ) {
+        if (collector.closed || isCaptchaHost(url)) return
         Regex("pixeldrain" + "\\.com/(?:u|api/file)/([A-Za-z0-9]+)").find(url)?.let { match ->
             val direct = "https://pixeldrain" +
                 ".com/api/file/${match.groupValues[1]}?download"
-            if (!isAlive(direct, mapOf("User-Agent" to ua))) return false
-            callback(
-                newExtractorLink(
-                    source = name,
-                    name = "PixelDrain",
-                    url = direct,
-                    type = ExtractorLinkType.VIDEO,
-                ) {
-                    this.quality = quality
-                    headers = mapOf("User-Agent" to ua)
-                }
+            offerValidated(
+                collector, name, "PixelDrain", direct, ExtractorLinkType.VIDEO,
+                referer, quality, mapOf("User-Agent" to ua), null,
             )
-            return true
+            return
         }
         if (url.contains(".mp4", true) || url.contains(".mkv", true) ||
             url.contains(".m3u8", true)
         ) {
-            if (!isAlive(
-                    url,
-                    mapOf("User-Agent" to ua, "Referer" to referer),
-                )
-            ) return false
-            callback(
-                newExtractorLink(
-                    source = name,
-                    name = name,
-                    url = url,
-                    type = if (url.contains(".m3u8", true)) {
-                        ExtractorLinkType.M3U8
-                    } else {
-                        ExtractorLinkType.VIDEO
-                    },
-                ) {
-                    this.referer = referer
-                    this.quality = quality
-                    headers = mapOf("User-Agent" to ua)
-                }
+            offerValidated(
+                collector, name, name, url,
+                if (url.contains(".m3u8", true)) {
+                    ExtractorLinkType.M3U8
+                } else {
+                    ExtractorLinkType.VIDEO
+                },
+                referer, quality, mapOf("User-Agent" to ua), null,
             )
-            return true
+            return
         }
         val collected = Collections.synchronizedList(mutableListOf<ExtractorLink>())
-        withTimeoutOrNull(10_000L) {
+        withTimeoutOrNull(5_000L) {
             try {
                 loadExtractor(url, referer, subtitleCallback) { link ->
                     collected.add(link)
@@ -583,30 +778,20 @@ class OtakudesuProvider : MainAPI() {
                 // Extractor failed; fall through with whatever it gave.
             }
         }
-        val emitted = AtomicBoolean(false)
-        collected.toList().amap { link ->
-            val checkHeaders = link.headers +
-                (link.referer?.takeIf { it.isNotBlank() }
-                    ?.let { mapOf("Referer" to it) } ?: emptyMap())
-            if (isAlive(link.url, checkHeaders)) {
-                emitted.set(true)
-                callback(
-                    newExtractorLink(link.source, link.name, link.url, link.type) {
-                        this.referer = link.referer
-                        this.quality = if (quality != Qualities.Unknown.value) {
-                            quality
-                        } else {
-                            link.quality
-                        }
-                        this.headers = link.headers
-                        this.extractorData = link.extractorData
-                    }
+        if (collector.closed) return
+        collected.toList().distinctBy { it.url }.amap { link ->
+            guard {
+                offerValidated(
+                    collector, link.source, link.name, link.url, link.type,
+                    link.referer ?: referer,
+                    if (quality != Qualities.Unknown.value) quality else link.quality,
+                    link.headers, link.extractorData,
                 )
             }
         }
-        return emitted.get()
     }
 }
+
 
 /**
  * Mirror hosts the built-in extractor list does not cover (it has
