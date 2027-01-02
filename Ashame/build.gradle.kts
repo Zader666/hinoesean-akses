@@ -1,4 +1,4 @@
-version = 1
+version = 2
 
 cloudstream {
     description = "Ashame Fansub - Drama & Movie Jepang Sub Indo"
