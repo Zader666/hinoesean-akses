@@ -415,18 +415,21 @@ class OploverzProvider : MainAPI() {
             ) return
             mirrors.add(Mirror(clean, server, getQualityFromName(clean)))
         }
-        // streamUrl entries: {"source":"Nonton Online 720p","url":"..."}
-        Regex(""""source"\s*:\s*"([^"]+)"\s*,\s*"url"\s*:\s*"(https?://[^"]+)"""")
+        // streamUrl entries in the SSR payload use UNQUOTED keys:
+        // streamUrl:[{source:"HD",url:"https://player.abyssplayer.com/..."}]
+        // (Seitokai ep8, verified 2027-01-02). Quoted JSON keys also occur,
+        // so the quotes around key names are optional in these patterns.
+        Regex(""""?source"?\s*:\s*"([^"]+)"\s*,\s*"?url"?\s*:\s*"(https?://[^"]+)"""")
             .findAll(unescaped).forEach { add(it.groupValues[2], it.groupValues[1]) }
-        // download_links entries: {"host":"FILEDON","url":"..."} with the
+        // download_links entries: {host:"FILEDON",url:"..."} with the
         // quality in the enclosing resolutions block; approximate quality
-        // from the nearest preceding "quality":"NNNp".
-        Regex(""""host"\s*:\s*"([^"]+)"\s*,\s*"url"\s*:\s*"(https?://[^"]+)"""")
+        // from the nearest preceding quality:"NNNp".
+        Regex(""""?host"?\s*:\s*"([^"]+)"\s*,\s*"?url"?\s*:\s*"(https?://[^"]+)"""")
             .findAll(unescaped).forEach { match ->
                 val before = unescaped.substring(
                     maxOf(0, match.range.first - 200), match.range.first,
                 )
-                val quality = Regex(""""quality"\s*:\s*"(\d{3,4}p)"""")
+                val quality = Regex(""""?quality"?\s*:\s*"(\d{3,4}p)"""")
                     .findAll(before).lastOrNull()?.groupValues?.get(1).orEmpty()
                 val host = match.groupValues[1].lowercase()
                     .replaceFirstChar { it.uppercase() }
@@ -441,6 +444,9 @@ class OploverzProvider : MainAPI() {
                 url.contains("pixeldrain.com/") -> add(url, "PixelDrain")
                 url.contains("filedon.co/") -> add(url, "Filedon")
                 url.contains("acefile.co/") -> add(url, "AceFile")
+                url.contains("abyssplayer.com/") -> add(url, "Abyss")
+                url.contains("upbolt.to/") -> add(url, "Upbolt")
+                url.contains("4meplayer.pro/") -> add(url, "4MePlayer")
             }
         }
         return mirrors
@@ -459,9 +465,10 @@ class OploverzProvider : MainAPI() {
         return try {
             fun priority(url: String): Int = when {
                 url.contains("filedon.co") -> 0
-                url.contains("blogger.com") || url.contains("pixeldrain.com") -> 1
-                url.contains("gofile.io") -> 2
-                else -> 3
+                url.contains("abyssplayer.com") -> 1
+                url.contains("blogger.com") || url.contains("pixeldrain.com") -> 2
+                url.contains("gofile.io") -> 3
+                else -> 4
             }
             val ordered = mirrors.sortedBy { priority(it.url) }
             val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -519,6 +526,18 @@ class OploverzProvider : MainAPI() {
                 url.contains("filedon.co") ->
                     emitFiledon(url, pageUrl, mirror, state, callback) ||
                         loadExtractorSafe(url, pageUrl, mirror, state, subtitleCallback, callback)
+
+                url.contains("abyssplayer.com") || url.contains("hydrax") -> {
+                    var found = false
+                    AbyssPlayer.extract(
+                        mirror.server, url, pageUrl, subtitleCallback,
+                    ) { link ->
+                        if (state.tryEmit(link, callback)) found = true
+                    }
+                    found || loadExtractorSafe(
+                        url, pageUrl, mirror, state, subtitleCallback, callback,
+                    )
+                }
 
                 url.contains("blogger.com/video.g") ->
                     emitBlogger(url, pageUrl, mirror, state, callback) ||
