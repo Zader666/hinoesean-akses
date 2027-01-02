@@ -66,6 +66,28 @@
         "name": "Anisail"
     },
     {
+        "iconUrl": "https://drivenime.com/favicon.ico",
+        "fileHash": "sha256-3281fd7e5fdd9bde3d0cac83084a7c48e3f1e128cf12061f9d12c0f98d4b8dca",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/Zader666/hinoesean-akses",
+        "fileSize": 33861,
+        "status": 1,
+        "language": "id",
+        "authors": [
+            "HinoeSean"
+        ],
+        "tvTypes": [
+            "Anime",
+            "AnimeMovie",
+            "OVA"
+        ],
+        "version": 1,
+        "internalName": "Drivenime",
+        "description": "Drivenime - Download Anime Batch Sub Indo",
+        "url": "https://raw.githubusercontent.com/Zader666/hinoesean-akses/builds/Drivenime.cs3",
+        "name": "Drivenime"
+    },
+    {
         "iconUrl": "https://kusonime.cc/favicon.ico",
         "fileHash": "sha256-a720e9663f24ecdd33a08314a6675545d3c0d47b3636e428d754af40fcb202a7",
         "apiVersion": 1,
