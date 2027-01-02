@@ -44,28 +44,6 @@
         "name": "Anisail"
     },
     {
-        "iconUrl": "https://kuronime.space/uploads/1794869585380-6bd541f37ca5.webp",
-        "fileHash": "sha256-708f59a49da152da486193762b3b6ff30ed9839326dc4e633a349615fb26fe4a",
-        "apiVersion": 1,
-        "repositoryUrl": "https://github.com/Zader666/hinoesean-akses",
-        "fileSize": 60725,
-        "status": 1,
-        "language": "id",
-        "authors": [
-            "HinoeSean"
-        ],
-        "tvTypes": [
-            "Anime",
-            "AnimeMovie",
-            "OVA"
-        ],
-        "version": 2,
-        "internalName": "Kuronime",
-        "description": "Kuronime - Nonton Anime & Donghua Sub Indo",
-        "url": "https://raw.githubusercontent.com/Zader666/hinoesean-akses/builds/Kuronime.cs3",
-        "name": "Kuronime"
-    },
-    {
         "iconUrl": "https://kusonime.cc/favicon.ico",
         "fileHash": "sha256-24cc35afe5d72adf5183557d5be07c038e1dfc174838a541f39d01ef96f9de3b",
         "apiVersion": 1,
