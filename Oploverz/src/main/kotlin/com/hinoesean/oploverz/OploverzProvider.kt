@@ -67,10 +67,19 @@ class OploverzProvider : MainAPI() {
     override val supportedTypes =
         setOf(TvType.Anime, TvType.AnimeMovie, TvType.TvSeries, TvType.Movie)
 
+    // Home sections mirror the site's "Rilis Terbaru" tabs
+    // (ALL / Movie / BD / Donghua / Lainnya, screenshot 2027-01-02).
+    // The API filters episodes by ?release=<tab value>; "Lainnya" is the
+    // site dropdown holding Live Action/OVA/Special/ONA, merged here.
+    // Verified 2027-01-02: Movie 264, BD 132, Donghua 12,
+    // Live Action 19, OVA 13, Special 19, ONA 28 episode rows.
     override val mainPage = mainPageOf(
-        "episodes" to "Episode Terbaru",
+        "all" to "Rilis Terbaru",
+        "Movie" to "Movie",
+        "BD" to "BD",
+        "Donghua" to "Donghua",
+        "lainnya" to "Lainnya",
         "hot" to "Sedang Hangat",
-        "series" to "Series Terbaru",
     )
 
     private val api = "https://backapi.oploverz.ac/api"
@@ -146,9 +155,28 @@ class OploverzProvider : MainAPI() {
         val pages = start..(start + 2)
         val cards = try {
             when (request.data) {
-                "episodes" -> cardsFromApi({ p -> "$api/episodes?page=$p" }, pages)
+                "all" -> cardsFromApi({ p -> "$api/episodes?page=$p" }, pages)
                 "hot" -> cardsFromApi({ p -> "$api/series?hot=true&page=$p" }, pages)
-                else -> cardsFromApi({ p -> "$api/series?page=$p" }, pages)
+                "lainnya" -> {
+                    // Site dropdown contents, merged + deduped by slug.
+                    val merged = mutableListOf<SearchResponse>()
+                    val seen = mutableSetOf<String>()
+                    for (tab in listOf("Live Action", "OVA", "Special", "ONA")) {
+                        val encoded = URLEncoder.encode(tab, "UTF-8")
+                        for (card in cardsFromApi(
+                            { p -> "$api/episodes?release=$encoded&page=$p" }, pages,
+                        )) {
+                            if (seen.add(card.url)) merged.add(card)
+                        }
+                    }
+                    merged
+                }
+                else -> {
+                    val encoded = URLEncoder.encode(request.data, "UTF-8")
+                    cardsFromApi(
+                        { p -> "$api/episodes?release=$encoded&page=$p" }, pages,
+                    )
+                }
             }
         } catch (e: Exception) {
             if (e is CancellationException) throw e
@@ -389,6 +417,7 @@ class OploverzProvider : MainAPI() {
                 url.contains("gofile.io/d/") -> add(url, "GoFile")
                 url.contains("pixeldrain.com/") -> add(url, "PixelDrain")
                 url.contains("filedon.co/") -> add(url, "Filedon")
+                url.contains("acefile.co/") -> add(url, "AceFile")
             }
         }
         return mirrors
@@ -571,14 +600,26 @@ class OploverzProvider : MainAPI() {
         val unescaped = text
             .replace("\\u003d", "=").replace("\\u0026", "&")
             .replace("\\/", "/").replace("&quot;", "\"").replace("&amp;", "&")
-        val streams = Regex("""https?://[^\s"'<>\\]+\.(?:mp4|mkv|m3u8)(?:\?[^\s"'<>\\]*)?""")
-            .findAll(unescaped).map { it.value.trimEnd('"', ',', ']') }
-            .distinct().toList()
+        // The signed URL lives in the payload "url" field; a greedy
+        // generic regex truncates it at the second ".mp4" inside the
+        // filename query param, breaking the signature (400 on phone,
+        // verified 2027-01-02). Extract the field whole, fall back to
+        // a non-greedy match.
+        val streams = (
+            Regex(""""url"\s*:\s*"(https?://[^"]+\.(?:mp4|mkv|m3u8)(?:\?[^"]*)?)"""")
+                .findAll(unescaped).map { it.groupValues[1] } +
+                Regex("""https?://[^\s"'<>\\?]+?\.(?:mp4|mkv|m3u8)(?:\?[^\s"'<>\\]*)?""")
+                    .findAll(unescaped).map { it.value.trimEnd('"', ',', ']') }
+            ).distinct().toList()
+        val fileQuality = Regex(""""name"\s*:\s*"([^"]*\d{3,4}p[^"]*)"""")
+            .find(unescaped)?.groupValues?.get(1)
+            ?.let { getQualityFromName(it) }
+            ?.takeIf { it != Qualities.Unknown.value }
         var any = false
         for (streamUrl in streams.take(3)) {
             val quality = getQualityFromName(streamUrl).takeIf {
                 it != Qualities.Unknown.value
-            } ?: mirror.quality
+            } ?: fileQuality ?: mirror.quality
             val emitted = emitValidated(
                 newExtractorLink(
                     source = name,
