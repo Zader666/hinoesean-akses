@@ -630,7 +630,7 @@ class MovieBoxKuProvider : MainAPI() {
         }
 
         var found = false
-        fun emit(stream: StreamItem, label: String, type: ExtractorLinkType) {
+        suspend fun emit(stream: StreamItem, label: String, type: ExtractorLinkType) {
             val streamUrl = stream.url ?: return
             callback(
                 newExtractorLink(source = name, name = label, url = streamUrl, type = type) {
