@@ -22,6 +22,8 @@ import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.loadExtractor
 import com.lagradost.cloudstream3.utils.newExtractorLink
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import org.jsoup.Jsoup
@@ -58,6 +60,17 @@ import java.net.URLEncoder
  * before giving up — a section only comes back empty if no host
  * returned anything at all, and even then the plain catalogue is
  * used as a last-resort section instead of a blank page.
+ *
+ * v4 (2027-01-02): home/list worked on the phone but nothing played.
+ * MuviPro Server 1 is an Abyss/Hydrax embed, which the built-in
+ * extractors do not support, so v3 handed it to loadExtractor and got
+ * no link back. The Abyss extractor (decryption + loopback Range
+ * proxy) is now ported from the Lk21 module and registered in the
+ * plugin; Server 2/3 are Filesunny embeds whose /api/stream metadata
+ * endpoint is open but returns no stream URL (the stream sits behind
+ * its obfuscated ads-gate flow), so those are skipped cleanly unless
+ * the API ever exposes a direct file. loadLinks is fully guarded:
+ * per-embed timeout + try/catch, dedupe, Server 1 emitted first.
  */
 class RebahinProvider : MainAPI() {
     override var mainUrl = "https://rebahin21.media"
@@ -81,6 +94,10 @@ class RebahinProvider : MainAPI() {
 
     private val ua =
         "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+
+    private companion object {
+        const val EMBED_TIMEOUT_MS = 25_000L
+    }
 
     /** Verified-alive catalogue first, challenged canonical domain as fallback. */
     private val hosts = listOf(
@@ -658,21 +675,6 @@ class RebahinProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit,
     ): Boolean {
-        val candidates = (listOf(data) + orderedHosts().map { rebase(it, data) }).distinct()
-        var pageUrl: String? = null
-        var html: String? = null
-        for (candidate in candidates) {
-            val text = fetchText(candidate, "${originOf(candidate)}/") ?: continue
-            pageUrl = candidate
-            html = text
-            break
-        }
-        val usedUrl = pageUrl ?: return false
-        val pageHtml = html ?: return false
-        val host = originOf(usedUrl)
-        val doc = Jsoup.parse(pageHtml, usedUrl)
-        val unescaped = pageHtml.replace("\\\"", "\"").replace("\\/", "/")
-
         var found = false
         val emitted = mutableSetOf<String>()
         val emit: (ExtractorLink) -> Unit = { link ->
@@ -681,99 +683,246 @@ class RebahinProvider : MainAPI() {
                 callback(link)
             }
         }
-
-        // 1) Inline player sources (API-app shape), best quality first.
-        val inline = mutableListOf<Pair<Int, String>>()
-        val sourcePattern = Regex(
-            """"(?:playbackUrl|file|url|src)"\s*:\s*"([^"]+\.(?:m3u8|mp4)[^"]*)""""
-        )
-        for (match in sourcePattern.findAll(unescaped)) {
-            val videoUrl = resolveAgainst(host, match.groupValues[1].trim())
-            if (!videoUrl.startsWith("http")) continue
-            // Quality from the same JSON object only, not a neighbour's.
-            val objectStart = unescaped.lastIndexOf('{', match.range.first)
-            val objectEnd = unescaped.indexOf('}', match.range.last)
-            val window = if (objectStart >= 0 && objectEnd > objectStart) {
-                unescaped.substring(objectStart, objectEnd + 1)
-            } else {
-                match.value
+        try {
+            val candidates = (listOf(data) + orderedHosts().map { rebase(it, data) }).distinct()
+            var pageUrl: String? = null
+            var html: String? = null
+            for (candidate in candidates) {
+                val text = fetchText(candidate, "${originOf(candidate)}/") ?: continue
+                pageUrl = candidate
+                html = text
+                break
             }
-            val quality = Regex("""(?i)"quality"\s*:\s*"?(2160|1440|1080|720|480|360)""")
-                .find(window)?.groupValues?.get(1)?.toIntOrNull()
-                ?: Regex("""(2160|1440|1080|720|480|360)p""").find(videoUrl)
-                    ?.groupValues?.get(1)?.toIntOrNull()
-                ?: Qualities.Unknown.value
-            inline.add(quality to videoUrl)
-        }
-        inline.distinctBy { it.second }
-            .sortedByDescending { it.first }
-            .forEach { (quality, videoUrl) ->
-                emit(
-                    newExtractorLink(
-                        name,
-                        "$name ${if (quality > 0) "${quality}p" else "Auto"}",
-                        videoUrl,
-                        if (videoUrl.contains(".m3u8", true)) {
-                            ExtractorLinkType.M3U8
-                        } else {
-                            ExtractorLinkType.VIDEO
-                        },
-                    ) {
-                        referer = "$host/"
-                        this.quality = quality
-                    }
-                )
-            }
+            val usedUrl = pageUrl ?: return false
+            val pageHtml = html ?: return false
+            val host = originOf(usedUrl)
+            val doc = Jsoup.parse(pageHtml, usedUrl)
+            val unescaped = pageHtml.replace("\\\"", "\"").replace("\\/", "/")
 
-        // 2) WordPress (DooPlay-style) server options resolved via AJAX,
-        //    plus plain iframe/data-url embeds.
-        val embeds = LinkedHashSet<String>()
-        embeds.addAll(muviProEmbeds(host, usedUrl, doc))
-        embeds.addAll(dooPlayEmbeds(host, usedUrl, doc))
-        for (iframe in doc.select("iframe")) {
-            for (attr in listOf("src", "data-src", "data-litespeed-src", "data-lazy-src")) {
-                iframe.attr(attr).trim().takeIf { it.isNotBlank() }
-                    ?.let { embeds.add(resolveAgainst(host, it)) }
+            // 1) Inline player sources (API-app shape), best quality first.
+            val inline = mutableListOf<Pair<Int, String>>()
+            val sourcePattern = Regex(
+                """"(?:playbackUrl|file|url|src)"\s*:\s*"([^"]+\.(?:m3u8|mp4)[^"]*)""""
+            )
+            for (match in sourcePattern.findAll(unescaped)) {
+                val videoUrl = resolveAgainst(host, match.groupValues[1].trim())
+                if (!videoUrl.startsWith("http")) continue
+                // Quality from the same JSON object only, not a neighbour's.
+                val objectStart = unescaped.lastIndexOf('{', match.range.first)
+                val objectEnd = unescaped.indexOf('}', match.range.last)
+                val window = if (objectStart >= 0 && objectEnd > objectStart) {
+                    unescaped.substring(objectStart, objectEnd + 1)
+                } else {
+                    match.value
+                }
+                val quality = Regex("""(?i)"quality"\s*:\s*"?(2160|1440|1080|720|480|360)""")
+                    .find(window)?.groupValues?.get(1)?.toIntOrNull()
+                    ?: Regex("""(2160|1440|1080|720|480|360)p""").find(videoUrl)
+                        ?.groupValues?.get(1)?.toIntOrNull()
+                    ?: Qualities.Unknown.value
+                inline.add(quality to videoUrl)
             }
-        }
-        for (element in doc.select(
-            "#player-list a[data-url], .player-list a[data-url], " +
-                "a[data-server][data-url], li[data-url], div[data-embed]"
-        )) {
-            val raw = element.attr("data-url").ifBlank { element.attr("data-embed") }.trim()
-            if (raw.isNotBlank()) embeds.add(resolveAgainst(host, raw))
-        }
-        for (option in doc.select("select option[value]")) {
-            val value = option.attr("value").trim()
-            if (value.startsWith("http")) embeds.add(value)
-        }
+            inline.distinctBy { it.second }
+                .sortedByDescending { it.first }
+                .forEach { (quality, videoUrl) ->
+                    emit(
+                        newExtractorLink(
+                            name,
+                            "$name ${if (quality > 0) "${quality}p" else "Auto"}",
+                            videoUrl,
+                            if (videoUrl.contains(".m3u8", true)) {
+                                ExtractorLinkType.M3U8
+                            } else {
+                                ExtractorLinkType.VIDEO
+                            },
+                        ) {
+                            referer = "$host/"
+                            this.quality = quality
+                        }
+                    )
+                }
 
-        for (embed in embeds) {
-            if (!embed.startsWith("http")) continue
-            if (isSkippedEmbed(embed)) continue
-            when {
-                embed.contains(".m3u8", true) || embed.contains(".mp4", true) -> emit(
-                    newExtractorLink(
-                        name,
-                        name,
-                        embed,
-                        if (embed.contains(".m3u8", true)) {
-                            ExtractorLinkType.M3U8
-                        } else {
-                            ExtractorLinkType.VIDEO
-                        },
-                    ) { referer = usedUrl }
-                )
-                else -> runCatching {
-                    loadExtractor(embed, usedUrl, subtitleCallback, emit)
+            // 2) Server embeds, MuviPro Server 1 first so the Abyss
+            //    link reaches the player as fast as possible.
+            val embeds = LinkedHashMap<String, String>() // url -> label
+            fun addEmbed(label: String, url: String) {
+                if (url.startsWith("http") && url !in embeds) embeds[url] = label
+            }
+            muviProEmbeds(host, usedUrl, doc).forEach { (label, url) -> addEmbed(label, url) }
+            dooPlayEmbeds(host, usedUrl, doc).forEach { (label, url) -> addEmbed(label, url) }
+            for (iframe in doc.select("iframe")) {
+                for (attr in listOf("src", "data-src", "data-litespeed-src", "data-lazy-src")) {
+                    iframe.attr(attr).trim().takeIf { it.isNotBlank() }
+                        ?.let { addEmbed("Server", resolveAgainst(host, it)) }
                 }
             }
+            for (element in doc.select(
+                "#player-list a[data-url], .player-list a[data-url], " +
+                    "a[data-server][data-url], li[data-url], div[data-embed]"
+            )) {
+                val raw = element.attr("data-url").ifBlank { element.attr("data-embed") }.trim()
+                val label = element.attr("data-server").trim()
+                    .ifBlank { element.text().trim() }.ifBlank { "Server" }
+                if (raw.isNotBlank()) addEmbed(label, resolveAgainst(host, raw))
+            }
+            for (option in doc.select("select option[value]")) {
+                val value = option.attr("value").trim()
+                if (value.startsWith("http")) {
+                    addEmbed(option.text().trim().ifBlank { "Server" }, value)
+                }
+            }
+
+            for ((embed, label) in embeds) {
+                if (isSkippedEmbed(embed)) continue
+                // One bad/slow server must never take the rest down.
+                withTimeoutOrNull(EMBED_TIMEOUT_MS) {
+                    try {
+                        extractEmbed(label, embed, usedUrl, subtitleCallback, emit)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        // skip this server, keep the others
+                    }
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // Never crash loadLinks; whatever was emitted stands.
         }
         return found
     }
 
+    private suspend fun extractEmbed(
+        label: String,
+        embed: String,
+        pageUrl: String,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        emit: (ExtractorLink) -> Unit,
+    ) {
+        val embedHost = runCatching { URI(embed).host }.getOrNull().orEmpty().lowercase()
+        when {
+            // MuviPro Server 1: Abyss/Hydrax, unsupported by the
+            // built-in extractors — use the ported extractor.
+            AbyssPlayer.isAbyssHost(embedHost) ->
+                AbyssPlayer.extract(label, embed, pageUrl, subtitleCallback, emit)
+            // MuviPro Server 2/3: Filesunny (see fileSunny).
+            embedHost.contains("filesunny") ->
+                fileSunny(label, embed, subtitleCallback, emit)
+            embed.contains(".m3u8", true) || embed.contains(".mp4", true) -> emit(
+                newExtractorLink(
+                    name,
+                    "$name $label".trim(),
+                    embed,
+                    if (embed.contains(".m3u8", true)) {
+                        ExtractorLinkType.M3U8
+                    } else {
+                        ExtractorLinkType.VIDEO
+                    },
+                ) { referer = pageUrl }
+            )
+            else -> loadExtractor(embed, pageUrl, subtitleCallback, emit)
+        }
+    }
+
+    /**
+     * Filesunny embed (filesunny-play.com/<slug>). Verified 2027-01-02:
+     * GET /api/stream?s=<slug> answers 200 without CAPTCHA/Turnstile,
+     * but only with metadata (title/poster/ads/subtitles) — no stream
+     * URL; playback is unlocked inside its obfuscated ads-gate flow,
+     * which is not bypassed here. So this only emits if the API ever
+     * exposes a direct stream/file/sources field, and otherwise skips
+     * the server cleanly.
+     */
+    private suspend fun fileSunny(
+        label: String,
+        embed: String,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        emit: (ExtractorLink) -> Unit,
+    ): Boolean {
+        val uri = runCatching { URI(embed) }.getOrNull() ?: return false
+        val slug = uri.path.orEmpty().trim('/').substringAfterLast('/')
+            .takeIf { it.isNotBlank() } ?: return false
+        val origin = "${uri.scheme}://${uri.host}"
+        val text = runCatching {
+            app.get(
+                "$origin/api/stream?s=${URLEncoder.encode(slug, "UTF-8")}",
+                referer = embed,
+                headers = mapOf("User-Agent" to ua, "Accept" to "application/json"),
+                timeout = 15L,
+            ).text
+        }.getOrNull() ?: return false
+        if (isChallengePage(text)) return false
+        val data = runCatching { JSONObject(text).optJSONObject("data") }.getOrNull()
+            ?: return false
+
+        val subs = data.optJSONArray("subtitles")
+        if (subs != null) {
+            for (i in 0 until subs.length()) {
+                val sub = subs.optJSONObject(i) ?: continue
+                val subUrl = sub.optString("file").ifBlank { sub.optString("url") }
+                val lang = sub.optString("label").ifBlank { sub.optString("lang") }
+                    .ifBlank { "Indonesian" }
+                if (subUrl.startsWith("http")) {
+                    runCatching { subtitleCallback(SubtitleFile(lang, subUrl)) }
+                }
+            }
+        }
+
+        var found = false
+        fun emitFile(rawUrl: String, qualityText: String) {
+            val fileUrl = resolveAgainst(origin, rawUrl.trim())
+            if (!fileUrl.startsWith("http")) return
+            if (!fileUrl.contains(".m3u8", true) && !fileUrl.contains(".mp4", true)) return
+            val quality = Regex("""(2160|1440|1080|720|480|360)""").find(qualityText)
+                ?.groupValues?.get(1)?.toIntOrNull() ?: Qualities.Unknown.value
+            emit(
+                newExtractorLink(
+                    name,
+                    "$name $label".trim(),
+                    fileUrl,
+                    if (fileUrl.contains(".m3u8", true)) {
+                        ExtractorLinkType.M3U8
+                    } else {
+                        ExtractorLinkType.VIDEO
+                    },
+                ) {
+                    referer = "$origin/"
+                    this.quality = quality
+                }
+            )
+            found = true
+        }
+        fun scan(obj: JSONObject?) {
+            if (obj == null) return
+            for (key in listOf("stream", "file", "url", "src", "hls", "mp4")) {
+                obj.optString(key).takeIf { it.isNotBlank() }
+                    ?.let { emitFile(it, obj.optString("label") + obj.optString("quality")) }
+                scan(obj.optJSONObject(key))
+            }
+            val sources = obj.optJSONArray("sources")
+            if (sources != null) {
+                for (i in 0 until sources.length()) {
+                    val source = sources.optJSONObject(i)
+                    if (source != null) {
+                        scan(source)
+                    } else {
+                        sources.optString(i).takeIf { it.isNotBlank() }
+                            ?.let { emitFile(it, "") }
+                    }
+                }
+            }
+        }
+        scan(data)
+        return found
+    }
+
     /** MuviPro (rebahin21) Server 1..N tabs resolved via admin-ajax. */
-    private suspend fun muviProEmbeds(host: String, pageUrl: String, doc: Document): List<String> {
+    private suspend fun muviProEmbeds(
+        host: String,
+        pageUrl: String,
+        doc: Document,
+    ): List<Pair<String, String>> {
         val postId = doc.selectFirst(
             ".muvipro_player_content[data-id], #muvipro_player_content_id[data-id]"
         )?.attr("data-id")?.trim()?.takeIf { it.isNotBlank() } ?: return emptyList()
@@ -782,8 +931,9 @@ class RebahinProvider : MainAPI() {
             .filter { it.matches(Regex("""p\d+""")) }
             .distinct()
             .ifEmpty { listOf("p1", "p2", "p3") }
-        val embeds = mutableListOf<String>()
+        val embeds = mutableListOf<Pair<String, String>>()
         for (tab in tabs) {
+            val label = "Server " + tab.removePrefix("p")
             val response = runCatching {
                 app.post(
                     "$host/wp-admin/admin-ajax.php",
@@ -805,20 +955,24 @@ class RebahinProvider : MainAPI() {
             Regex("""(?:src|href)\s*=\s*["']([^"']+)["']""").findAll(response)
                 .map { resolveAgainst(host, it.groupValues[1].trim()) }
                 .filter { it.startsWith("http") }
-                .forEach { embeds.add(it) }
+                .forEach { embeds.add(label to it) }
         }
-        return embeds.distinct()
+        return embeds.distinctBy { it.second }
     }
 
-    private suspend fun dooPlayEmbeds(host: String, pageUrl: String, doc: Document): List<String> {
+    private suspend fun dooPlayEmbeds(
+        host: String,
+        pageUrl: String,
+        doc: Document,
+    ): List<Pair<String, String>> {
         val options = doc.select(
             "#playeroptions li[data-post], .playeroptions li[data-post], " +
                 "li[data-post][data-nume]"
         )
         if (options.isEmpty()) return emptyList()
-        val embeds = mutableListOf<String>()
+        val embeds = mutableListOf<Pair<String, String>>()
         for (option in options) {
-            val label = option.text().trim()
+            val label = option.text().trim().ifBlank { "Server" }
             if (isCaptchaServer(label)) continue
             val response = runCatching {
                 app.post(
@@ -845,10 +999,10 @@ class RebahinProvider : MainAPI() {
             Regex("""(?:src|href)\s*=\s*["']([^"']+)["']""").findAll(embedHtml)
                 .map { resolveAgainst(host, it.groupValues[1].trim()) }
                 .filter { it.startsWith("http") }
-                .forEach { embeds.add(it) }
-            if (embedHtml.trim().startsWith("http")) embeds.add(embedHtml.trim())
+                .forEach { embeds.add(label to it) }
+            if (embedHtml.trim().startsWith("http")) embeds.add(label to embedHtml.trim())
         }
-        return embeds.distinct()
+        return embeds.distinctBy { it.second }
     }
 
     private fun isCaptchaServer(text: String): Boolean =
