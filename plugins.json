@@ -67,10 +67,10 @@
     },
     {
         "iconUrl": "https://kusonime.cc/favicon.ico",
-        "fileHash": "sha256-8083d4f15fad265fc87dbcb2d0dfe11f0ab9544758f79f8657dfaa607f3a0dd8",
+        "fileHash": "sha256-24cc35afe5d72adf5183557d5be07c038e1dfc174838a541f39d01ef96f9de3b",
         "apiVersion": 1,
         "repositoryUrl": "https://github.com/Zader666/hinoesean-akses",
-        "fileSize": 48285,
+        "fileSize": 61214,
         "status": 1,
         "language": "id",
         "authors": [
@@ -81,7 +81,7 @@
             "AnimeMovie",
             "OVA"
         ],
-        "version": 1,
+        "version": 2,
         "internalName": "Kusonime",
         "description": "Kusonime - Nonton Anime Sub Indo",
         "url": "https://raw.githubusercontent.com/Zader666/hinoesean-akses/builds/Kusonime.cs3",
