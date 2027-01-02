@@ -457,7 +457,7 @@ class RebahinProvider : MainAPI() {
         return null
     }
 
-    private fun parseLoad(url: String, doc: Document): LoadResponse? {
+    private suspend fun parseLoad(url: String, doc: Document): LoadResponse? {
         val host = originOf(url)
         val rawTitle = doc.selectFirst("meta[property=og:title]")?.attr("content")?.trim()
             ?.ifBlank { null }
@@ -469,7 +469,7 @@ class RebahinProvider : MainAPI() {
             ?: doc.selectFirst(".year, .date, span.year")?.text()
                 ?.let { Regex("""(19|20)\d{2}""").find(it)?.value?.toIntOrNull() }
         val title = cleanTitle(rawTitle).ifEmpty { rawTitle }
-        val poster = doc.selectFirst("meta[property=og:image]")?.attr("content")
+        val poster: String? = doc.selectFirst("meta[property=og:image]")?.attr("content")
             ?.takeIf { it.startsWith("http") }
             ?: doc.selectFirst(".poster img, .thumb img, .sheader img")?.let { img ->
                 listOf("data-src", "src").firstNotNullOfOrNull { attr ->
