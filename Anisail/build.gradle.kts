@@ -1,4 +1,4 @@
-version = 1
+version = 2
 
 cloudstream {
     description = "Anisail - Nonton Anime Sub Indo"
@@ -11,4 +11,8 @@ cloudstream {
     )
     language = "id"
     iconUrl = "https://anisail.com/favicon.ico"
+}
+
+dependencies {
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
 }
