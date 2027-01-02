@@ -1,7 +1,6 @@
 package com.hinoesean.otakudesu
 
 import android.util.Base64
-import com.lagradost.cloudstream3.DubStatus
 import com.lagradost.cloudstream3.HomePageList
 import com.lagradost.cloudstream3.HomePageResponse
 import com.lagradost.cloudstream3.LoadResponse
@@ -13,7 +12,7 @@ import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.TvType
 import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.mainPageOf
-import com.lagradost.cloudstream3.newAnimeLoadResponse
+import com.lagradost.cloudstream3.newTvSeriesLoadResponse
 import com.lagradost.cloudstream3.newAnimeSearchResponse
 import com.lagradost.cloudstream3.newEpisode
 import com.lagradost.cloudstream3.newHomePageResponse
@@ -26,6 +25,7 @@ import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import java.net.URLEncoder
+import kotlinx.coroutines.runBlocking
 
 /**
  * Otakudesu - anime sub Indo, classic WordPress theme.
@@ -174,7 +174,7 @@ class OtakudesuProvider : MainAPI() {
             }
         }?.distinctBy { it.data }?.reversed().orEmpty()
 
-        return newAnimeLoadResponse(title, url, type) {
+        return newTvSeriesLoadResponse(title, url, type, episodes) {
             posterUrl = poster
             this.plot = plot
             this.year = year
@@ -184,7 +184,6 @@ class OtakudesuProvider : MainAPI() {
                 statusText.contains("complete", true) -> ShowStatus.Completed
                 else -> null
             }
-            addEpisodes(DubStatus.Subbed, episodes)
         }
     }
 
@@ -344,7 +343,7 @@ class OtakudesuProvider : MainAPI() {
         var emitted = false
         loadExtractor(url, referer, subtitleCallback) { link ->
             emitted = true
-            callback(
+            runBlocking { callback(
                 newExtractorLink(link.source, link.name, link.url, link.type) {
                     this.referer = link.referer
                     this.quality = if (quality != Qualities.Unknown.value) {
@@ -355,7 +354,7 @@ class OtakudesuProvider : MainAPI() {
                     this.headers = link.headers
                     this.extractorData = link.extractorData
                 }
-            )
+            ) }
         }
         return emitted
     }
