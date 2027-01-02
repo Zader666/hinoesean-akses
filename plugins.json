@@ -22,6 +22,28 @@
         "name": "Alqanime"
     },
     {
+        "iconUrl": "https://tv14.lk21official.cc/favicon.ico",
+        "fileHash": "sha256-4e51f5acef8494e525ac7d430bb31952a5e282ba7155018292b7a056617ac93a",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/Zader666/hinoesean-akses",
+        "fileSize": 25909,
+        "status": 1,
+        "language": "id",
+        "authors": [
+            "HinoeSean"
+        ],
+        "tvTypes": [
+            "Movie",
+            "TvSeries",
+            "AsianDrama"
+        ],
+        "version": 1,
+        "internalName": "Lk21",
+        "description": "LK21 - Film & Series Sub Indo",
+        "url": "https://raw.githubusercontent.com/Zader666/hinoesean-akses/builds/Lk21.cs3",
+        "name": "Lk21"
+    },
+    {
         "iconUrl": "https://h5-static.aoneroom.com/oneroomStatic/public/pwa/pwa1-512x512.png",
         "fileHash": "sha256-ae93ce15164aab77f0e4088be7befa0bb84160a94e6f212ca0cf0df9e7f906b9",
         "apiVersion": 1,
@@ -43,27 +65,5 @@
         "description": "MovieBox - Film, Series, Anime, dan Drama Asia (filter dewasa/Midnight)",
         "url": "https://raw.githubusercontent.com/Zader666/hinoesean-akses/builds/MovieBox.cs3",
         "name": "MovieBox"
-    },
-    {
-        "iconUrl": "https://n3x.me/favicon-32x32.png",
-        "fileHash": "sha256-bc72bf811e0faa33c4669a9de4e2ba9e92f9998ba958b8297f70e416584224d4",
-        "apiVersion": 1,
-        "repositoryUrl": "https://github.com/Zader666/hinoesean-akses",
-        "fileSize": 22988,
-        "status": 1,
-        "language": "id",
-        "authors": [
-            "HinoeSean"
-        ],
-        "tvTypes": [
-            "Movie",
-            "TvSeries",
-            "Anime"
-        ],
-        "version": 1,
-        "internalName": "N3x",
-        "description": "N3X - Film, Series, Anime Sub Indo",
-        "url": "https://raw.githubusercontent.com/Zader666/hinoesean-akses/builds/N3x.cs3",
-        "name": "N3x"
     }
 ]
