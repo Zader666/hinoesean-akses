@@ -1,10 +1,10 @@
 [
     {
         "iconUrl": "https://alqanime.net/favicon.ico",
-        "fileHash": "sha256-5cedd3e4f157e488c68d0b12b05dc89a25b6f329348e2affeba00bd3a9b70321",
+        "fileHash": "sha256-fe79266e1277adb57c5c8c0855af03f19ceaa07f51af4dd2f8a5f2541b16e350",
         "apiVersion": 1,
         "repositoryUrl": "https://github.com/Zader666/hinoesean-akses",
-        "fileSize": 28195,
+        "fileSize": 31186,
         "status": 1,
         "language": "id",
         "authors": [
@@ -15,7 +15,7 @@
             "TvSeries",
             "Movie"
         ],
-        "version": 3,
+        "version": 4,
         "internalName": "Alqanime",
         "description": "Alqanime - Anime Batch Sub Indo",
         "url": "https://raw.githubusercontent.com/Zader666/hinoesean-akses/builds/Alqanime.cs3",
