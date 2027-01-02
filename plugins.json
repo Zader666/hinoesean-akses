@@ -89,10 +89,10 @@
     },
     {
         "iconUrl": "https://moviebox26.com/favicon.ico",
-        "fileHash": "sha256-1f1c1abb999780a8e89c79556de4f5a33b8457bc9654f3c618381abb700f1734",
+        "fileHash": "sha256-fd80db43d84940e7dc4ae907db76ca62df1430f60085774ae88ebd7cf258359f",
         "apiVersion": 1,
         "repositoryUrl": "https://github.com/Zader666/hinoesean-akses",
-        "fileSize": 62689,
+        "fileSize": 62765,
         "status": 1,
         "language": "en",
         "authors": [
@@ -104,7 +104,7 @@
             "Anime",
             "AsianDrama"
         ],
-        "version": 1,
+        "version": 2,
         "internalName": "MovieBoxKu",
         "description": "MovieBoxKu - Film, Series, Anime, dan Drama Asia dari moviebox26.com (filter dewasa/Midnight)",
         "url": "https://raw.githubusercontent.com/Zader666/hinoesean-akses/builds/MovieBoxKu.cs3",
