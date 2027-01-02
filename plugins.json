@@ -111,28 +111,6 @@
         "name": "MovieBox"
     },
     {
-        "iconUrl": "https://nganime.id/icon.png",
-        "fileHash": "sha256-18d9dbe86e464b7bee4a0d661f78230259d5b652d207e1f5b30f4d2d468a13bc",
-        "apiVersion": 1,
-        "repositoryUrl": "https://github.com/Zader666/hinoesean-akses",
-        "fileSize": 59625,
-        "status": 1,
-        "language": "en",
-        "authors": [
-            "HinoeSean"
-        ],
-        "tvTypes": [
-            "Anime",
-            "AnimeMovie",
-            "OVA"
-        ],
-        "version": 2,
-        "internalName": "Nganime",
-        "description": "Nganime - Anime Streaming Multi Provider",
-        "url": "https://raw.githubusercontent.com/Zader666/hinoesean-akses/builds/Nganime.cs3",
-        "name": "Nganime"
-    },
-    {
         "iconUrl": "https://samehadaku.casa/favicon.ico",
         "fileHash": "sha256-2a69e73ecffa388a6f791edfe47bff4ef67dd7c6cf17cce295af1ccb32e91d14",
         "apiVersion": 1,
