@@ -21,6 +21,7 @@ import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.loadExtractor
 import com.lagradost.cloudstream3.utils.newExtractorLink
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
@@ -36,8 +37,13 @@ import java.net.URLEncoder
  * Search uses the site's JSON endpoint. Detail pages carry the synopsis,
  * a `script#season-data` JSON for series episodes, and the player list
  * (`#player-list a[data-url]`) whose entries point at a videonode iframe
- * gateway; resolving it yields the real embed (playcdn HLS, Abyss/Hydrax,
- * etc.). Captcha-gated servers (cast/byse) are skipped, never bypassed.
+ * gateway; resolving it yields the real embed. P2P resolves to playcdn
+ * HLS; HYDRAX resolves to an Abyss embed, which the built-in extractors
+ * do not handle, so [AbyssPlayer] extracts it (all qualities, decrypted
+ * through a loopback proxy). Other embeds go through the built-in
+ * extractors. Links are emitted most-reliable first (P2P, then HYDRAX,
+ * then the rest), deduped by URL. Captcha-gated servers (cast/byse) are
+ * skipped, never bypassed.
  */
 class Lk21Provider : MainAPI() {
     override var mainUrl = "https://tv14.lk21official.cc"
@@ -61,6 +67,10 @@ class Lk21Provider : MainAPI() {
 
     private val ua =
         "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+
+    private companion object {
+        const val SERVER_TIMEOUT_MS = 25_000L
+    }
 
     private val imageHeaders get() = mapOf("Referer" to "$mainUrl/")
 
@@ -238,32 +248,59 @@ class Lk21Provider : MainAPI() {
         callback: (ExtractorLink) -> Unit,
     ): Boolean {
         val doc = fetch(data)
-        val players = doc.select("#player-list a[data-url]").map { a ->
-            a.text().trim().ifBlank { a.attr("data-server") } to a.attr("data-url")
+        val players = doc.select(
+            "#player-list a[data-url], .player-list a[data-url], " +
+                "a[data-server][data-url], #player-list li[data-url]"
+        ).map { a ->
+            val label = a.attr("data-server").trim().ifBlank { a.text().trim() }
+                .ifBlank { "Server" }
+            label to a.attr("data-url")
         }.ifEmpty {
-            doc.select("iframe#main-player[src]").map { "Player" to it.attr("src") }
+            doc.select("iframe#main-player[src], iframe[src*=videonode]")
+                .map { "Player" to it.attr("src") }
         }.map { (label, url) -> label to resolveUrl(url) }
+            .filter { it.second.startsWith("http") }
             .distinctBy { it.second }
             .filterNot { (label, url) -> isCaptchaServer(label, url) }
+            .sortedBy { (label, _) -> serverRank(label) }
 
-        var found = false
+        // Collect first, then emit deduped in reliability order, so a
+        // fast-but-flaky server cannot jump ahead of P2P/HYDRAX and the
+        // same file never appears twice under two server names.
+        val collected = mutableListOf<Pair<Int, ExtractorLink>>()
         for ((label, url) in players) {
-            runCatching {
-                if (extractPlayer(label, url, subtitleCallback) { link ->
-                        found = true
-                        callback(link)
+            withTimeoutOrNull(SERVER_TIMEOUT_MS) {
+                runCatching {
+                    extractPlayer(label, url, subtitleCallback) { link ->
+                        collected.add(serverRank(label) to link)
                     }
-                ) {
-                    found = true
                 }
             }
         }
+        val seen = mutableSetOf<String>()
+        var found = false
+        collected
+            .sortedWith(compareBy({ it.first }, { -it.second.quality }))
+            .forEach { (_, link) ->
+                if (seen.add(link.url)) {
+                    callback(link)
+                    found = true
+                }
+            }
         return found
+    }
+
+    /** P2P (playcdn HLS) first, HYDRAX (Abyss) second, anything else last. */
+    private fun serverRank(label: String): Int = when {
+        label.contains("p2p", true) || label.contains("playcdn", true) -> 0
+        label.contains("hydrax", true) || label.contains("abyss", true) -> 1
+        else -> 2
     }
 
     private fun isCaptchaServer(label: String, url: String): Boolean {
         val captcha = setOf("cast", "byse")
         if (label.trim().lowercase() in captcha) return true
+        if (Regex("""(?i)\b(cast|byse)\b""").containsMatchIn(label)) return true
         val server = Regex("""/iframe\d*/([^/]+)/""").find(url)
             ?.groupValues?.get(1)?.lowercase()
         return server in captcha
@@ -283,6 +320,10 @@ class Lk21Provider : MainAPI() {
         }
         val embedHost = runCatching { URI(embed).host }.getOrNull().orEmpty().lowercase()
         return when {
+            // HYDRAX: Abyss embed, not covered by the built-in extractors.
+            AbyssPlayer.isAbyssHost(embedHost) ->
+                AbyssPlayer.extract(label, embed, "https://videonode.de/", subtitleCallback, emit) ||
+                    loadExtractor(embed, "https://videonode.de/", subtitleCallback, emit)
             embedHost.contains("playcdn") -> playcdn(label, embed, emit)
             embed.contains(".m3u8", true) -> {
                 emit(
@@ -300,8 +341,45 @@ class Lk21Provider : MainAPI() {
                 )
                 true
             }
-            else -> loadExtractor(embed, "https://videonode.de/", subtitleCallback, emit)
+            else -> loadExtractor(embed, "https://videonode.de/", subtitleCallback, emit) ||
+                scrapeEmbedPage(label, embed, emit)
         }
+    }
+
+    /** Last resort for unknown embeds: a direct file URL in the page. */
+    private suspend fun scrapeEmbedPage(
+        label: String,
+        embed: String,
+        emit: (ExtractorLink) -> Unit,
+    ): Boolean {
+        val html = runCatching {
+            app.get(
+                embed,
+                referer = "https://videonode.de/",
+                headers = mapOf("User-Agent" to ua),
+                timeout = 15L,
+            ).text
+        }.getOrNull() ?: return false
+        val file = Regex(
+            """(?:file|src|source)\s*[:=]\s*["']([^"']+\.(?:m3u8|mp4)[^"']*)["']"""
+        ).find(html)?.groupValues?.get(1)?.replace("\\/", "/") ?: return false
+        val fileUrl = resolveUrl(file)
+        if (!fileUrl.startsWith("http")) return false
+        emit(
+            newExtractorLink(
+                name,
+                "$name $label",
+                fileUrl,
+                if (fileUrl.contains(".m3u8", true)) {
+                    ExtractorLinkType.M3U8
+                } else {
+                    ExtractorLinkType.VIDEO
+                },
+            ) {
+                referer = embed
+            }
+        )
+        return true
     }
 
     private suspend fun resolveVideonode(url: String): String? {
@@ -319,7 +397,9 @@ class Lk21Provider : MainAPI() {
             ),
             timeout = 15L,
         ).text
-        return JSONObject(json).optString("embedUrl").ifBlank { null }
+        val embed = JSONObject(json).optString("embedUrl").ifBlank { null }
+            ?: Regex("""https?://[^"\s]+""").find(json)?.value
+        return embed?.let { resolveUrl(it) }
     }
 
     private suspend fun playcdn(
