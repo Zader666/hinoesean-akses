@@ -7,5 +7,6 @@ import com.lagradost.cloudstream3.plugins.Plugin
 class RebahinPlugin : Plugin() {
     override fun load() {
         registerMainAPI(RebahinProvider())
+        registerExtractorAPI(AbyssExtractor())
     }
 }
