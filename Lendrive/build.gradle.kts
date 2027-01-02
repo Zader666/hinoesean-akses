@@ -12,3 +12,7 @@ cloudstream {
     language = "id"
     iconUrl = "https://lendrive.web.id/favicon.ico"
 }
+
+dependencies {
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+}
