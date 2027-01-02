@@ -89,10 +89,10 @@
     },
     {
         "iconUrl": "https://h5-static.aoneroom.com/oneroomStatic/public/pwa/pwa1-512x512.png",
-        "fileHash": "sha256-ae93ce15164aab77f0e4088be7befa0bb84160a94e6f212ca0cf0df9e7f906b9",
+        "fileHash": "sha256-4fd1a1077cae5e6ba7bf3bbb05e5cd95801ff1bc437c9ae2ca8bdd11db04098f",
         "apiVersion": 1,
         "repositoryUrl": "https://github.com/Zader666/hinoesean-akses",
-        "fileSize": 88727,
+        "fileSize": 94253,
         "status": 1,
         "language": "en",
         "authors": [
@@ -104,7 +104,7 @@
             "Anime",
             "AsianDrama"
         ],
-        "version": 13,
+        "version": 14,
         "internalName": "MovieBox",
         "description": "MovieBox - Film, Series, Anime, dan Drama Asia (filter dewasa/Midnight)",
         "url": "https://raw.githubusercontent.com/Zader666/hinoesean-akses/builds/MovieBox.cs3",
