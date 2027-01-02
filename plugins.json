@@ -111,11 +111,11 @@
         "name": "Otakudesu"
     },
     {
-        "iconUrl": "https://rebahinxxi3.website/favicon.ico",
-        "fileHash": "sha256-62dcb08ac5d5e090d753c093b539305c4003ae59ea7c068f8599d91cc0b1c011",
+        "iconUrl": "https://rebahin21.media/favicon.ico",
+        "fileHash": "sha256-a354060d7b88a550039b9ef124243a361c9e3eed8f0dd9821c9e0fc9f08a60ca",
         "apiVersion": 1,
         "repositoryUrl": "https://github.com/Zader666/hinoesean-akses",
-        "fileSize": 43124,
+        "fileSize": 44102,
         "status": 1,
         "language": "id",
         "authors": [
@@ -126,7 +126,7 @@
             "TvSeries",
             "AsianDrama"
         ],
-        "version": 2,
+        "version": 3,
         "internalName": "Rebahin",
         "description": "Rebahin - Film & Series Sub Indo",
         "url": "https://raw.githubusercontent.com/Zader666/hinoesean-akses/builds/Rebahin.cs3",
