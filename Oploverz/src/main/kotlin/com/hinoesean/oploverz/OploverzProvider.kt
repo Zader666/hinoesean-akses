@@ -512,36 +512,38 @@ class OploverzProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit,
     ): Boolean {
-        var any = false
-        val wrapped: (ExtractorLink) -> Unit = { link ->
-            if (!state.closed.get()) {
-                val renamed = newExtractorLink(
-                    source = name,
-                    name = if (link.name.isBlank()) mirror.server
-                    else "${mirror.server} ${link.name}",
-                    url = link.url,
-                    type = link.type,
-                ) {
-                    quality = if (link.quality != Qualities.Unknown.value) {
-                        link.quality
-                    } else {
-                        mirror.quality
-                    }
-                    headers = link.headers
-                    referer = link.referer
-                }
-                if (state.tryEmit(renamed, callback)) any = true
-            }
-        }
-        return try {
+        val collected = Collections.synchronizedList(mutableListOf<ExtractorLink>())
+        try {
             withTimeoutOrNull(15_000) {
-                loadExtractor(url, pageUrl, subtitleCallback, wrapped)
-            } ?: false
-            any
+                loadExtractor(url, pageUrl, subtitleCallback) { link ->
+                    collected.add(link)
+                }
+            }
         } catch (e: Exception) {
             if (e is CancellationException) throw e
-            any
         }
+        var any = false
+        for (link in synchronized(collected) { collected.toList() }
+            .distinctBy { it.url }.take(12)) {
+            if (state.closed.get()) break
+            val renamed = newExtractorLink(
+                source = name,
+                name = if (link.name.isBlank()) mirror.server
+                else "${mirror.server} ${link.name}",
+                url = link.url,
+                type = link.type,
+            ) {
+                quality = if (link.quality != Qualities.Unknown.value) {
+                    link.quality
+                } else {
+                    mirror.quality
+                }
+                headers = link.headers
+                referer = link.referer
+            }
+            if (state.tryEmit(renamed, callback)) any = true
+        }
+        return any
     }
 
     /**
