@@ -100,9 +100,24 @@ class KusonimeProvider : MainAPI() {
     private fun cardFrom(container: Element): SearchResponse? {
         val anchor = container.select("a[href^=/series/], a[href^=/watch/]")
             .firstOrNull() ?: return null
-        val href = seriesUrl(resolveUrl(anchor.attr("href")))
-        if (!href.startsWith("$mainUrl/series/")) return null
         val poster = posterOf(container) ?: return null
+        // Updatan cards link /watch/<episode-slug>, whose slug can be
+        // LONGER than the series slug (Majutsu...-ikeru-densetsu-to-naru
+        // episode 1 vs series ...-ikeru; stripping "-episode-1" 404s,
+        // verified live 2027-01-02, 1 of 10 Updatan cards). The site's
+        // own poster file is named by series slug
+        // (/posters/<series-slug>.jpg, 142/142 listing cards checked),
+        // so prefer it for watch links; external posters fall back to
+        // stripping the episode suffix.
+        val rawHref = resolveUrl(anchor.attr("href"))
+        val posterSlug = Regex("/posters/([a-z0-9][a-z0-9-]*)\\.(?:jpg|jpeg|png|webp)")
+            .find(poster)?.groupValues?.get(1)
+        val href = if (rawHref.contains("/watch/") && posterSlug != null) {
+            "$mainUrl/series/$posterSlug"
+        } else {
+            seriesUrl(rawHref)
+        }
+        if (!href.startsWith("$mainUrl/series/")) return null
         val imgAlt = container.select("img").firstOrNull()?.attr("alt")?.trim().orEmpty()
         val title = cleanTitle(
             anchor.attr("aria-label").trim()
@@ -111,7 +126,18 @@ class KusonimeProvider : MainAPI() {
                 .replace(Regex("(?i)\\s*Episode\\s*\\d+.*$"), "")
         )
         if (title.length < 2) return null
-        val type = if (title.contains(" Movie", true)) TvType.AnimeMovie else TvType.Anime
+        // Card badge "Ep 12ONA<Title>" / "Episode 1MovieAdmin" carries
+        // the real type; title-only detection missed movies without
+        // "Movie" in the name (BanG Dream! Ave Mujica: Prima Aurora).
+        val badge = Regex("(?i)(?:Ep|Episode)\\s*\\d+(?:\\.\\d+)?(Movie|Special|OVA|ONA|TV)")
+            .find(container.text())?.groupValues?.get(1)
+        val type = when {
+            badge.equals("Movie", true) || title.contains(" Movie", true) ->
+                TvType.AnimeMovie
+            badge.equals("OVA", true) || badge.equals("ONA", true) ||
+                badge.equals("Special", true) -> TvType.OVA
+            else -> TvType.Anime
+        }
         return newAnimeSearchResponse(title, href, type) {
             posterUrl = poster
         }
@@ -187,7 +213,8 @@ class KusonimeProvider : MainAPI() {
             val typeText = item.optString("type")
             val type = when {
                 typeText.contains("Movie", true) -> TvType.AnimeMovie
-                typeText.contains("OVA", true) || typeText.contains("Special", true) -> TvType.OVA
+                typeText.contains("OVA", true) || typeText.contains("ONA", true) ||
+                    typeText.contains("Special", true) -> TvType.OVA
                 else -> TvType.Anime
             }
             results.add(
@@ -221,55 +248,90 @@ class KusonimeProvider : MainAPI() {
         val ogImage = posterUrl(
             doc.select("meta[property=og:image]").firstOrNull()?.attr("content")
         )?.takeIf { slug.isEmpty() || it.contains("slug=$slug") }
-        val poster = doc.select("img").firstNotNullOfOrNull { img ->
-            val alt = img.attr("alt").trim()
-            if (alt != title && alt != "Latar $title") {
-                null
-            } else {
+        fun altPoster(requireSlugFile: Boolean): String? =
+            doc.select("img").firstNotNullOfOrNull { img ->
+                val alt = img.attr("alt").trim()
+                if (alt != title && alt != "Latar $title") {
+                    null
+                } else {
+                    listOf("src", "data-src", "data-lazy-src")
+                        .firstNotNullOfOrNull { attr -> posterUrl(img.attr(attr)) }
+                        ?.takeIf {
+                            !requireSlugFile ||
+                                (it.contains("/posters/") &&
+                                    (slug.isEmpty() || it.contains("/posters/$slug.")))
+                        }
+                }
+            }
+        // Pass 1 slug-named poster file; pass 2 alt-exact poster on an
+        // external host (Bleach Kashin-tan / One Piece: Heroines use
+        // i*.wp.com posters; alt is exactly this title, ad banners and
+        // recommendation cards cannot match). Og-image stays last.
+        val poster = altPoster(requireSlugFile = true)
+            ?: altPoster(requireSlugFile = false)
+            ?: doc.select("img").firstNotNullOfOrNull { img ->
                 listOf("src", "data-src", "data-lazy-src")
                     .firstNotNullOfOrNull { attr -> posterUrl(img.attr(attr)) }
-                    ?.takeIf {
-                        it.contains("/posters/") &&
-                            (slug.isEmpty() || it.contains("/posters/$slug."))
-                    }
-            }
-        } ?: doc.select("img").firstNotNullOfOrNull { img ->
-            listOf("src", "data-src", "data-lazy-src")
-                .firstNotNullOfOrNull { attr -> posterUrl(img.attr(attr)) }
-                ?.takeIf { slug.isNotEmpty() && it.contains("/posters/$slug.") }
-        } ?: ogImage
+                    ?.takeIf { slug.isNotEmpty() && it.contains("/posters/$slug.") }
+            } ?: ogImage
         val background = ogImage ?: poster
         val plot = doc.select("meta[property=og:description]").firstOrNull()
             ?.attr("content")?.trim()?.takeIf { it.isNotBlank() }
         val tags = doc.select("a[href^=/genre/]").map { it.text().trim() }
             .filter { it.isNotEmpty() }.distinct()
         val bodyText = doc.body().text()
-        val status = if (bodyText.contains("Ongoing")) {
+        // Detail badge renders as "<Status><Type><Title>" in body text
+        // (e.g. "CompletedMovieKobayashi-san...", "OngoingTVTougen...",
+        // verified 10/10 titles 2027-01-02). The old "Anime Movie"
+        // check never matched, so movies without "Movie" in the title
+        // showed as 1-episode series.
+        val badge = Regex("(Ongoing|Completed)(Movie|TV|OVA|ONA|Special|Music)")
+            .find(bodyText)
+        val status = if (badge?.groupValues?.get(1) == "Ongoing" ||
+            (badge == null && bodyText.contains("Ongoing"))
+        ) {
             ShowStatus.Ongoing
         } else {
             ShowStatus.Completed
         }
-        val isMovie = bodyText.contains("Anime Movie") || title.contains(" Movie", true)
+        val isMovie = badge?.groupValues?.get(2) == "Movie" ||
+            title.contains(" Movie", true)
 
-        val episodeMap = linkedMapOf<String, Int?>()
+        // Anchor text carries fractional numbers ("7.5" recap episode,
+        // slug ...-episode-7-5-...); the slug regex alone collapsed it
+        // to a duplicate "Episode 7" (Solo Leveling, verified live).
+        val episodeMap = linkedMapOf<String, Float?>()
         for (anchor in doc.select("a[href^=/watch/]")) {
             val href = resolveUrl(anchor.attr("href"))
-            val epNum = Regex("(?i)(?:episode|ep)[-\\s]?(\\d+)")
-                .find(href.substringAfter("/watch/"))
-                ?.groupValues?.get(1)?.toIntOrNull()
-                ?: anchor.text().trim().toIntOrNull()
+            val epNum = anchor.text().trim().toFloatOrNull()
+                ?: Regex("(?i)(?:episode|ep)[-\\s]?(\\d+)(?:-(\\d+))?")
+                    .find(href.substringAfter("/watch/"))
+                    ?.let { match ->
+                        val whole = match.groupValues[1]
+                        val frac = match.groupValues[2]
+                        if (frac.isEmpty()) whole.toFloatOrNull()
+                        else "$whole.$frac".toFloatOrNull()
+                    }
             if (href !in episodeMap || episodeMap[href] == null) {
                 episodeMap[href] = epNum
             }
         }
         val episodes = episodeMap.entries
-            .sortedBy { it.value ?: Int.MAX_VALUE }
+            .sortedBy { it.value ?: Float.MAX_VALUE }
             .map { (href, epNum) ->
                 newEpisode(href) {
-                    name = if (epNum != null) "Episode $epNum" else "Episode"
-                    episode = epNum
+                    name = when {
+                        epNum == null -> "Episode"
+                        epNum % 1f == 0f -> "Episode ${epNum.toInt()}"
+                        else -> "Episode $epNum"
+                    }
+                    episode = epNum?.toInt()
                 }
             }
+        // A dead/unknown slug serves the generic 404 page (title
+        // "Kusonime — Nonton Anime", no poster, no episodes); never
+        // present it as a real series.
+        if (episodes.isEmpty() && poster == null) return null
 
         return if (isMovie && episodes.size <= 1) {
             newMovieLoadResponse(
@@ -347,7 +409,9 @@ class KusonimeProvider : MainAPI() {
                     "mediafire.com", "krakenfiles.com", "filemoon", "streamwish",
                     "vidhide", "dood", "mp4upload", "yourupload", "streamtape",
                     "mixdrop", "voe.sx", "filelions", "uqload", "streamruby",
-                    "luluvdo", "playhide", "embedwish",
+                    "luluvdo", "playhide", "embedwish", "filedon.co",
+                    "abyssplayer.com", "hlswish", "swishsrv", "obeywish",
+                    "upbolt.to", "kotaksb", "bioskop.si", "streamapi",
                 ).any { url.contains(it, true) } ||
                 listOf(".mp4", ".mkv", ".m3u8").any {
                     url.substringBefore("?").endsWith(it, true)
@@ -368,6 +432,8 @@ class KusonimeProvider : MainAPI() {
                 "filemoon", "streamwish", "vidhide", "dood", "mp4upload",
                 "yourupload", "streamtape", "mixdrop", "voe.sx", "filelions",
                 "uqload", "streamruby", "luluvdo", "playhide", "embedwish",
+                "filedon.co", "abyssplayer.com", "hlswish", "swishsrv",
+                "obeywish", "upbolt.to", "kotaksb", "bioskop.si", "streamapi",
             ).firstOrNull { href.contains(it, true) }
                 ?: if (Regex("(360|480|720|1080)p").containsMatchIn(anchor.text()) ||
                     listOf(".mp4", ".mkv", ".m3u8").any {
@@ -489,18 +555,24 @@ class KusonimeProvider : MainAPI() {
         }
     }
 
+    private enum class Liveness { ALIVE, DEAD, UNKNOWN }
+
     /**
-     * Light liveness check: range-GET of the first kilobyte, only HTTP
-     * 200/206 counts, HTML error pages rejected, HLS must be a real
-     * playlist. Dead embeds never reach the player.
+     * Light liveness check: range-GET of the first kilobyte. Only
+     * 200/206 with a non-HTML body (HLS must be a real playlist) is
+     * ALIVE. 404/410 is definitively DEAD and must never be emitted,
+     * not even as a fallback (Kimetsu movie: Filedon 404 + PixelDrain
+     * 404, v3 still emitted the dead PixelDrain link). Anything else
+     * (403, 5xx, timeout, network) is UNKNOWN: the player may still
+     * succeed from the phone, so it stays a fallback candidate.
      */
-    private suspend fun isAlive(
+    private suspend fun checkAlive(
         url: String,
         headers: Map<String, String>,
         referer: String?,
         isM3u8: Boolean,
-    ): Boolean {
-        if (!url.startsWith("http")) return false
+    ): Liveness {
+        if (!url.startsWith("http")) return Liveness.DEAD
         return try {
             withTimeoutOrNull(6_000) {
                 val merged = LinkedHashMap(headers)
@@ -509,21 +581,24 @@ class KusonimeProvider : MainAPI() {
                 }
                 merged["Range"] = "bytes=0-1023"
                 val res = app.get(url, headers = merged, referer = referer, timeout = 6L)
-                if (res.code != 200 && res.code != 206) {
-                    false
-                } else {
-                    val contentType = (res.headers["Content-Type"]
-                        ?: res.headers["content-type"]).orEmpty().lowercase()
-                    when {
-                        contentType.contains("text/html") -> false
-                        isM3u8 -> res.text.contains("#EXTM3U")
-                        else -> true
+                when {
+                    res.code == 404 || res.code == 410 -> Liveness.DEAD
+                    res.code != 200 && res.code != 206 -> Liveness.UNKNOWN
+                    else -> {
+                        val contentType = (res.headers["Content-Type"]
+                            ?: res.headers["content-type"]).orEmpty().lowercase()
+                        when {
+                            contentType.contains("text/html") -> Liveness.DEAD
+                            isM3u8 && !res.text.contains("#EXTM3U") ->
+                                Liveness.DEAD
+                            else -> Liveness.ALIVE
+                        }
                     }
                 }
-            } ?: false
+            } ?: Liveness.UNKNOWN
         } catch (e: Exception) {
             if (e is CancellationException) throw e
-            false
+            Liveness.UNKNOWN
         }
     }
 
@@ -533,17 +608,21 @@ class KusonimeProvider : MainAPI() {
         callback: (ExtractorLink) -> Unit,
     ): Boolean {
         if (state.closed.get()) return false
-        val alive = isAlive(
-            link.url,
-            link.headers,
-            link.referer,
-            link.type == ExtractorLinkType.M3U8 || link.url.contains(".m3u8", true),
-        )
-        return if (alive) {
-            state.tryEmit(link, callback)
-        } else {
-            state.addFallback(link)
-            false
+        return when (
+            checkAlive(
+                link.url,
+                link.headers,
+                link.referer,
+                link.type == ExtractorLinkType.M3U8 ||
+                    link.url.contains(".m3u8", true),
+            )
+        ) {
+            Liveness.ALIVE -> state.tryEmit(link, callback)
+            Liveness.UNKNOWN -> {
+                state.addFallback(link)
+                false
+            }
+            Liveness.DEAD -> false
         }
     }
 
@@ -771,7 +850,7 @@ class KusonimeProvider : MainAPI() {
                 "18", "34", "43" -> Qualities.P360.value
                 else -> quality
             }
-            val emitted = state.tryEmit(
+            val emitted = emitValidated(
                 newExtractorLink(
                     source = name,
                     name = "$server Blogger",
@@ -782,7 +861,7 @@ class KusonimeProvider : MainAPI() {
                     this.quality = itagQuality
                     headers = mapOf("User-Agent" to ua)
                 },
-                callback,
+                state, callback,
             )
             any = emitted || any
         }
@@ -828,9 +907,15 @@ class KusonimeProvider : MainAPI() {
                 el.attr("src").takeIf { it.isNotBlank() }?.let { candidates.add(it) }
             }
         }
-        Regex("""(?:file|src|url)\s*[:=]\s*["']([^"']+)["']""")
+        // JSON form is "url":"https://..." (quote before the colon);
+        // without the optional quote the Filedon signed URL was missed
+        // and only a signature-truncated copy matched the mp4 scan
+        // below (greedy up to the filename repeated in the query),
+        // which the CDN rejects with 400. Verified live 2027-01-02 on
+        // Kobayashi Movie: fixed extraction range-GETs 206.
+        Regex("""(?:file|src|url)"?\s*[:=]\s*["']([^"']+)["']""")
             .findAll(unescaped).forEach { candidates.add(it.groupValues[1]) }
-        Regex("""https?://[^\s"'<>\\]+\.(?:mp4|mkv|m3u8)(?:\?[^\s"'<>\\]*)?""")
+        Regex("""https?://[^\s"'<>\\]+?\.(?:mp4|mkv|m3u8)(?:\?[^\s"'<>\\]*)?""")
             .findAll(unescaped)
             .forEach { candidates.add(it.value) }
         Regex("https" + "?://[^\\s\"'<>\\\\]*googlevideo\\.com/videoplayback[^\\s\"'<>\\\\]*")
@@ -840,7 +925,7 @@ class KusonimeProvider : MainAPI() {
             if (href.startsWith("http") && !href.contains("mirrored.to") &&
                 listOf(
                     "pixeldrain.com", "gofile.io", "mediafire.com", "acefile.co",
-                    "buzzheavier.com", "krakenfiles.com",
+                    "buzzheavier.com", "krakenfiles.com", "filedon.co",
                 ).any { href.contains(it, true) }
             ) {
                 candidates.add(href)
@@ -883,6 +968,7 @@ class KusonimeProvider : MainAPI() {
                             "pixeldrain.com", "gofile.io", "mediafire.com",
                             "acefile.co", "blogger.com", "vkspeed.com",
                             "krakenfiles.com", "buzzheavier.com",
+                            "filedon.co", "abyssplayer.com",
                         ).any { host -> it.contains(host, true) }
                 }.distinct().take(4)
             for (nestedUrl in nested) {
@@ -1011,7 +1097,7 @@ class KusonimeProvider : MainAPI() {
             for ((fileName, link) in files
                 .sortedByDescending { getQualityFromName(it.first) }.take(4)
             ) {
-                val ok = state.tryEmit(
+                val ok = emitValidated(
                     newExtractorLink(
                         source = name,
                         name = "GoFile",
@@ -1028,7 +1114,7 @@ class KusonimeProvider : MainAPI() {
                             "Cookie" to "accountToken=$token",
                         )
                     },
-                    callback,
+                    state, callback,
                 )
                 emitted = ok || emitted
             }
