@@ -1,6 +1,5 @@
 package com.hinoesean.anisail
 
-import com.lagradost.cloudstream3.DubStatus
 import com.lagradost.cloudstream3.HomePageList
 import com.lagradost.cloudstream3.HomePageResponse
 import com.lagradost.cloudstream3.LoadResponse
@@ -12,10 +11,10 @@ import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.TvType
 import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.mainPageOf
-import com.lagradost.cloudstream3.newAnimeLoadResponse
 import com.lagradost.cloudstream3.newAnimeSearchResponse
 import com.lagradost.cloudstream3.newEpisode
 import com.lagradost.cloudstream3.newHomePageResponse
+import com.lagradost.cloudstream3.newTvSeriesLoadResponse
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.Qualities
@@ -135,11 +134,8 @@ class AnisailProvider : MainAPI() {
         } else {
             TvType.Anime
         }
-        val epNum = Regex("(?i)Episode\\s?(\\d+)").find(rawTitle)
-            ?.groupValues?.get(1)?.toIntOrNull()
         return newAnimeSearchResponse(title, href, type) {
             posterUrl = poster
-            addSub(epNum)
         }
     }
 
@@ -216,13 +212,12 @@ class AnisailProvider : MainAPI() {
             }
         }.reversed()
 
-        return newAnimeLoadResponse(title, url, type) {
+        return newTvSeriesLoadResponse(title, url, type, episodes) {
             posterUrl = poster
             this.plot = plot
             this.year = year
             this.tags = tags
             showStatus = status
-            addEpisodes(DubStatus.Subbed, episodes)
         }
     }
 
