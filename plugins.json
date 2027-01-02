@@ -22,6 +22,28 @@
         "name": "Alqanime"
     },
     {
+        "iconUrl": "https://anisail.com/favicon.ico",
+        "fileHash": "sha256-c87de59b73030b3d63bc13c7472ce6abe7289fcff450f79fe5b2ce9bcf6e77ee",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/Zader666/hinoesean-akses",
+        "fileSize": 29844,
+        "status": 1,
+        "language": "id",
+        "authors": [
+            "HinoeSean"
+        ],
+        "tvTypes": [
+            "Anime",
+            "AnimeMovie",
+            "OVA"
+        ],
+        "version": 1,
+        "internalName": "Anisail",
+        "description": "Anisail - Nonton Anime Sub Indo",
+        "url": "https://raw.githubusercontent.com/Zader666/hinoesean-akses/builds/Anisail.cs3",
+        "name": "Anisail"
+    },
+    {
         "iconUrl": "https://tv14.lk21official.cc/favicon.ico",
         "fileHash": "sha256-d2ba0d2cc2c3142109bea4c2dbead2e6c3dfa9f23e31b567fa407e5ead2c4b65",
         "apiVersion": 1,
