@@ -1,4 +1,4 @@
-version = 1
+version = 2
 
 cloudstream {
     description = "LK21 - Film & Series Sub Indo"
