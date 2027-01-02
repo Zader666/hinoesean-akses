@@ -34,27 +34,33 @@ import java.net.URLEncoder
  * Rebahin — film & series sub Indo. No adult filter, per the owner's
  * choice for this site. Captcha-gated servers are skipped, never bypassed.
  *
- * Two different site shapes carry the Rebahin name, and the previous
- * version mixed them up, which is why the home page was empty on the
- * phone:
- *  - rebahinxxi3.website is a WordPress site (post slugs, /genre/...,
- *    ?s= search) sitting behind a Cloudflare challenge that the app
- *    cannot pass, so every section parsed zero cards;
- *  - the public Rebahin providers instead talk to the JSON API app
- *    (/api/movies, /api/tv, /api/search, detail pages /movies/{id} and
- *    /tv/{id} with inline `sources`/`playerSources` playback URLs) on
- *    its origin IPs, which avoids both the challenge and ISP domain
- *    blocking.
+ * Verified from the VM on 2027-01-02, after v2 still showed an empty
+ * home page on the phone:
+ *  - rebahinxxi3.website (and its .mom/.lol/.biz aliases, which 301 to
+ *    it) sits behind a Cloudflare managed challenge: every route —
+ *    home, /api/movies, /wp-json, /feed, genre pages — returns the
+ *    403 "Just a moment..." page to curl and to a real browser alike.
+ *    The app cannot pass that, so all v2 routes parsed zero cards.
+ *  - The two origin IPs v2 used are dead: 138.68.182.147 never
+ *    answers, and 139.59.197.199 only redirects http->https while its
+ *    https side returns an empty reply (and its certificate cannot
+ *    match a bare IP in the app anyway). Both are dropped.
+ *  - The address that actually serves a Rebahin catalogue today is
+ *    rebahin21.media (rebahin21.stream 301s to it; a recently updated
+ *    public provider points there): a WordPress/MuviPro site whose
+ *    home, /tv/, /category/<genre>/, ?s= search and WP REST all
+ *    answer 200 with real cards, /eps/<slug>-episode-N/ episode
+ *    pages, and a muvipro_player_content AJAX player (Server 1-3).
  *
- * This provider therefore tries several hosts and, per host, several
- * routes — JSON API first, then WordPress HTML cards, then the WP REST
- * API — and uses the first route that actually returns items. The host
- * that worked is remembered and tried first next time, so the home page
- * is only empty if every route on every host is dead. Detail and link
- * parsing accept both shapes regardless of which host served the card.
+ * So the alive host is tried first, the challenged canonical domain
+ * stays as a fallback in case the challenge is ever lifted, and per
+ * host every route (WordPress cards, JSON API, WP REST) is tried
+ * before giving up — a section only comes back empty if no host
+ * returned anything at all, and even then the plain catalogue is
+ * used as a last-resort section instead of a blank page.
  */
 class RebahinProvider : MainAPI() {
-    override var mainUrl = "https://rebahinxxi3.website"
+    override var mainUrl = "https://rebahin21.media"
     override var name = "Rebahin"
     override val hasMainPage = true
     override var lang = "id"
@@ -76,11 +82,11 @@ class RebahinProvider : MainAPI() {
     private val ua =
         "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
 
-    /** WordPress domain first as the named site, then the API origins. */
+    /** Verified-alive catalogue first, challenged canonical domain as fallback. */
     private val hosts = listOf(
+        "https://rebahin21.media",
         "https://rebahinxxi3.website",
-        "https://139.59.197.199",
-        "http://138.68.182.147",
+        "https://rebahinxxi3.mom",
     )
 
     @Volatile
@@ -99,9 +105,23 @@ class RebahinProvider : MainAPI() {
 
     // ------------------------------------------------------------ fetching
 
-    private fun isChallengePage(text: String): Boolean =
-        text.contains("Just a moment", true) &&
-            (text.contains("challenge-platform", true) || text.contains("cf-chl", true))
+    private fun isChallengePage(text: String): Boolean {
+        val lower = text.lowercase()
+        // Cloudflare managed challenge / Turnstile interstitials, plus
+        // the empty aaPanel placeholder some alias hosts serve.
+        if ("site is created successfully" in lower) return true
+        val challengeMarkers = listOf(
+            "challenge-platform", "cf-chl", "challenges.cloudflare.com",
+            "cf-mitigated", "/cdn-cgi/challenge", "turnstile",
+        )
+        val challengeText = listOf(
+            "just a moment", "performing security verification",
+            "checking your browser", "verify you are human",
+            "attention required", "security verification",
+        )
+        return challengeMarkers.any { it in lower } &&
+            challengeText.any { it in lower }
+    }
 
     /** Page text, or null on network failure / Cloudflare challenge. */
     private suspend fun fetchText(url: String, referer: String): String? {
@@ -315,7 +335,7 @@ class RebahinProvider : MainAPI() {
                 ?.let { Regex("""(19|20)\d{2}""").find(it)?.value?.toIntOrNull() }
         val isSeries = slugPath.startsWith("tv/") || slugPath.startsWith("tvshows/") ||
             className().contains("tvshows") || className().contains("series") ||
-            selectFirst(".episode, span.episode, .eggepisode, .badge-eps") != null
+            selectFirst(".episode, span.episode, .eggepisode, .badge-eps, .gmr-numbeps") != null
         val finalUrl = if (slugPath.startsWith("movies/") || slugPath.startsWith("tv/")) {
             url
         } else {
@@ -336,11 +356,24 @@ class RebahinProvider : MainAPI() {
         }
     }
 
+    /** rebahin21 uses /category/<genre>/ and has no /movies/ index. */
+    private fun translatePath(host: String, path: String): String =
+        if (host.contains("rebahin21")) {
+            when {
+                path.startsWith("genre/") -> "category/" + path.removePrefix("genre/")
+                path == "movies/" -> ""
+                else -> path
+            }
+        } else {
+            path
+        }
+
     private suspend fun wpCards(
         host: String,
-        path: String,
+        rawPath: String,
         page: Int,
     ): List<SearchResponse> {
+        val path = translatePath(host, rawPath)
         val pagePath = when {
             page <= 1 -> path
             path.isEmpty() -> "page/$page/"
@@ -348,8 +381,8 @@ class RebahinProvider : MainAPI() {
         }
         val doc = fetchDoc("$host/$pagePath", "$host/") ?: return emptyList()
         return doc.select(
-            "div.listupd article, article.item, div.item, div.bsx, div.ml-item, " +
-                "article.bs, div.movie-item, li.item, article"
+            "article.item-infinite, div.listupd article, article.item, div.item, " +
+                "div.bsx, div.ml-item, article.bs, div.movie-item, li.item, article"
         ).mapNotNull { it.card(host) }
             .distinctBy { it.url }
             .take(60)
@@ -388,24 +421,40 @@ class RebahinProvider : MainAPI() {
 
     // -------------------------------------------------------------- listing
 
-    override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        val items = when (request.data) {
-            "" -> tryHosts { host ->
-                val movies = apiItems(host, "api/movies?page=$page&limit=24")
-                if (movies.isEmpty()) {
-                    emptyList()
-                } else {
-                    interleave(movies, apiItems(host, "api/tv?page=$page&limit=24"))
+    /** Every listing route on one host; first route with items wins. */
+    private suspend fun hostItems(
+        host: String,
+        path: String,
+        page: Int,
+    ): List<SearchResponse> {
+        val cards = wpCards(host, path, page)
+        if (cards.isNotEmpty()) return cards
+        if (!host.contains("rebahin21")) {
+            // JSON API shape only exists on the canonical/API hosts;
+            // rebahin21 answers /api/* with a WordPress 404 page.
+            val api = when (path) {
+                "", "movies/" -> {
+                    val movies = apiItems(host, "api/movies?page=$page&limit=24")
+                    if (movies.isEmpty()) {
+                        emptyList()
+                    } else {
+                        interleave(movies, apiItems(host, "api/tv?page=$page&limit=24"))
+                    }
                 }
-            }.ifEmpty { tryHosts { host -> wpCards(host, "", page) } }
-                .ifEmpty { tryHosts { host -> wpJsonItems(host, null, page) } }
-            "movies/" -> tryHosts { host -> apiItems(host, "api/movies?page=$page&limit=24") }
-                .ifEmpty { tryHosts { host -> wpCards(host, "movies/", page) } }
-                .ifEmpty { tryHosts { host -> wpCards(host, "", page) } }
-            "tv/" -> tryHosts { host -> apiItems(host, "api/tv?page=$page&limit=24") }
-                .ifEmpty { tryHosts { host -> wpCards(host, "tvshows/", page) } }
-                .ifEmpty { tryHosts { host -> wpCards(host, "tv/", page) } }
-            else -> tryHosts { host -> wpCards(host, request.data, page) }
+                "tv/" -> apiItems(host, "api/tv?page=$page&limit=24")
+                else -> emptyList()
+            }
+            if (api.isNotEmpty()) return api
+        }
+        return wpJsonItems(host, null, page)
+    }
+
+    override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
+        var items = tryHosts { host -> hostItems(host, request.data, page) }
+        if (items.isEmpty() && request.data.isNotEmpty()) {
+            // Never show a blank section while any catalogue route is
+            // alive: fall back to the plain latest-posts listing.
+            items = tryHosts { host -> hostItems(host, "", page) }
         }
         return newHomePageResponse(
             if (items.isEmpty()) emptyList() else listOf(HomePageList(request.name, items)),
@@ -430,18 +479,22 @@ class RebahinProvider : MainAPI() {
         val trimmed = query.trim()
         if (trimmed.isEmpty()) return emptyList()
         val encoded = URLEncoder.encode(trimmed, "UTF-8")
-        return tryHosts { host -> apiItems(host, "api/search?q=$encoded") }
-            .ifEmpty {
-                tryHosts { host ->
-                    val doc = fetchDoc("$host/?s=$encoded", "$host/")
-                        ?: return@tryHosts emptyList()
-                    doc.select(
-                        "div.listupd article, article.item, div.item, div.bsx, " +
-                            "div.ml-item, article.bs, div.movie-item, li.item, article"
-                    ).mapNotNull { it.card(host) }.distinctBy { it.url }.take(60)
-                }
+        return tryHosts { host ->
+            val doc = fetchDoc("$host/?s=$encoded", "$host/")
+            val cards = doc?.select(
+                "article.item-infinite, div.listupd article, article.item, " +
+                    "div.item, div.bsx, div.ml-item, article.bs, " +
+                    "div.movie-item, li.item, article"
+            )?.mapNotNull { it.card(host) }?.distinctBy { it.url }?.take(60)
+                ?: emptyList()
+            when {
+                cards.isNotEmpty() -> cards
+                !host.contains("rebahin21") ->
+                    apiItems(host, "api/search?q=$encoded")
+                        .ifEmpty { wpJsonItems(host, trimmed, 1) }
+                else -> wpJsonItems(host, trimmed, 1)
             }
-            .ifEmpty { tryHosts { host -> wpJsonItems(host, trimmed, 1) } }
+        }
     }
 
     override suspend fun quickSearch(query: String): List<SearchResponse> = search(query)
@@ -675,6 +728,7 @@ class RebahinProvider : MainAPI() {
         // 2) WordPress (DooPlay-style) server options resolved via AJAX,
         //    plus plain iframe/data-url embeds.
         val embeds = LinkedHashSet<String>()
+        embeds.addAll(muviProEmbeds(host, usedUrl, doc))
         embeds.addAll(dooPlayEmbeds(host, usedUrl, doc))
         for (iframe in doc.select("iframe")) {
             for (attr in listOf("src", "data-src", "data-litespeed-src", "data-lazy-src")) {
@@ -716,6 +770,44 @@ class RebahinProvider : MainAPI() {
             }
         }
         return found
+    }
+
+    /** MuviPro (rebahin21) Server 1..N tabs resolved via admin-ajax. */
+    private suspend fun muviProEmbeds(host: String, pageUrl: String, doc: Document): List<String> {
+        val postId = doc.selectFirst(
+            ".muvipro_player_content[data-id], #muvipro_player_content_id[data-id]"
+        )?.attr("data-id")?.trim()?.takeIf { it.isNotBlank() } ?: return emptyList()
+        val tabs = doc.select(".muvipro-player-tabs a[href^=#p]")
+            .map { it.attr("href").trim().removePrefix("#") }
+            .filter { it.matches(Regex("""p\d+""")) }
+            .distinct()
+            .ifEmpty { listOf("p1", "p2", "p3") }
+        val embeds = mutableListOf<String>()
+        for (tab in tabs) {
+            val response = runCatching {
+                app.post(
+                    "$host/wp-admin/admin-ajax.php",
+                    data = mapOf(
+                        "action" to "muvipro_player_content",
+                        "tab" to tab,
+                        "post_id" to postId,
+                    ),
+                    referer = pageUrl,
+                    headers = mapOf(
+                        "User-Agent" to ua,
+                        "Origin" to host,
+                        "X-Requested-With" to "XMLHttpRequest",
+                    ),
+                    timeout = 20L,
+                ).text
+            }.getOrNull() ?: continue
+            if (isChallengePage(response)) continue
+            Regex("""(?:src|href)\s*=\s*["']([^"']+)["']""").findAll(response)
+                .map { resolveAgainst(host, it.groupValues[1].trim()) }
+                .filter { it.startsWith("http") }
+                .forEach { embeds.add(it) }
+        }
+        return embeds.distinct()
     }
 
     private suspend fun dooPlayEmbeds(host: String, pageUrl: String, doc: Document): List<String> {
