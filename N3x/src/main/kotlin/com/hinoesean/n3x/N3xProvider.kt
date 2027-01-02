@@ -13,7 +13,6 @@ import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.TvType
 import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.mainPageOf
-import com.lagradost.cloudstream3.newAnimeLoadResponse
 import com.lagradost.cloudstream3.newAnimeSearchResponse
 import com.lagradost.cloudstream3.newEpisode
 import com.lagradost.cloudstream3.newHomePageResponse
@@ -151,22 +150,19 @@ class N3xProvider : MainAPI() {
             ?.let { Regex("""\d+""").find(it)?.value?.toIntOrNull() }
 
         return when (post.type) {
-            "anime" -> newAnimeLoadResponse(title, url, TvType.Anime) {
+            "anime" -> newTvSeriesLoadResponse(title, url, TvType.Anime) {
                 posterUrl = poster
                 backgroundPosterUrl = backdrop
                 plot = post.description
                 year = post.release_year
                 this.tags = tags
                 val count = episodeCount ?: 1
-                addEpisodes(
-                    com.lagradost.cloudstream3.DubStatus.Subbed,
-                    (1..count).map { ep ->
-                        newEpisode("$id#ep=$ep") {
-                            episode = ep
-                            name = "Episode $ep"
-                        }
-                    },
-                )
+                episodes = (1..count).map { ep ->
+                    newEpisode("$id#ep=$ep") {
+                        episode = ep
+                        name = "Episode $ep"
+                    }
+                }
             }
             "series" -> newTvSeriesLoadResponse(title, url, TvType.TvSeries) {
                 posterUrl = poster
