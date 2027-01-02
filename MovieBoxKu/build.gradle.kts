@@ -1,4 +1,4 @@
-version = 1
+version = 2
 
 cloudstream {
     description = "MovieBoxKu - Film, Series, Anime, dan Drama Asia dari moviebox26.com (filter dewasa/Midnight)"
