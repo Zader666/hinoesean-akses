@@ -127,26 +127,54 @@ class AnoboyProvider : MainAPI() {
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         if (page > 1) return newHomePageResponse(emptyList(), hasNext = false)
-        val doc = fetch("$mainUrl/")
+        // Home sections only carry a handful of cards; the site's view
+        // pages (?abch_view=latest/movie/ongoing/live-action) list ~50
+        // cards each (verified 2027-01-02), so sections are filled from
+        // those. View pagination returns page 1 again, so no page 2.
+        val docs = supervisorScope {
+            listOf("", "?abch_view=latest", "?abch_view=movie", "?abch_view=ongoing", "?abch_view=live-action")
+                .map { suffix ->
+                    async {
+                        try {
+                            fetch("$mainUrl/$suffix")
+                        } catch (e: Exception) {
+                            if (e is CancellationException) throw e
+                            null
+                        }
+                    }
+                }.awaitAll()
+        }
+        val home = docs[0]
         val sectionNames = listOf(
             "Episode Terbaru", "Movie", "Live Action", "Baru ditambahkan",
         )
         val bySection = linkedMapOf<String, MutableList<SearchResponse>>()
-        // Latest-episode cards come before the first known h2 section.
-        var current: String? = "Episode Terbaru"
-        for (element in doc.select("h2, a.abch-card")) {
-            if (element.tagName() == "h2") {
-                val text = element.text().replace("✚", "").trim()
-                current = sectionNames.firstOrNull { text.equals(it, true) }
-                continue
-            }
-            val section = current ?: continue
-            val card = cardFrom(element) ?: continue
+        fun addCards(section: String, cards: List<SearchResponse>) {
             val list = bySection.getOrPut(section) { mutableListOf() }
-            if (list.none { it.url == card.url }) list.add(card)
+            for (card in cards) {
+                if (list.none { it.url == card.url }) list.add(card)
+            }
         }
+        if (home != null) {
+            var current: String? = "Episode Terbaru"
+            for (element in home.select("h2, a.abch-card")) {
+                if (element.tagName() == "h2") {
+                    val text = element.text().replace("✚", "").trim()
+                    current = sectionNames.firstOrNull { text.equals(it, true) }
+                    continue
+                }
+                val section = current ?: continue
+                val card = cardFrom(element) ?: continue
+                addCards(section, listOf(card))
+            }
+        }
+        docs[1]?.let { addCards("Episode Terbaru", cardsIn(it.body())) }
+        docs[2]?.let { addCards("Movie", cardsIn(it.body())) }
+        docs[4]?.let { addCards("Live Action", cardsIn(it.body())) }
+        docs[3]?.let { addCards("Baru ditambahkan", cardsIn(it.body())) }
+        docs[1]?.let { addCards("Baru ditambahkan", cardsIn(it.body())) }
         val lists = sectionNames.mapNotNull { sectionName ->
-            val cards = bySection[sectionName].orEmpty().take(30)
+            val cards = bySection[sectionName].orEmpty().take(50)
             if (cards.isEmpty()) null else HomePageList(sectionName, cards)
         }
         return newHomePageResponse(lists, hasNext = false)
@@ -236,6 +264,35 @@ class AnoboyProvider : MainAPI() {
                 }.awaitAll().flatten()
             }
             episodes = episodes + extra
+        }
+        // Fallback: some series pages (e.g. live action) render an empty
+        // .abseries-grid even when episode posts exist; collect episode
+        // cards anywhere on the page, then via site search by title,
+        // keeping only slugs that start with the series slug.
+        if (episodes.isEmpty()) {
+            val seriesSlug = seriesUrl.trimEnd('/').substringAfterLast('/')
+            fun matching(pageDoc: Document): List<Triple<Int, String, String>> =
+                pageDoc.select("a.abch-card[href]").mapNotNull { anchor ->
+                    val epUrl = resolveUrl(anchor.attr("href"))
+                    val epSlug = epUrl.trimEnd('/').substringAfterLast('/')
+                    if (!epUrl.startsWith(mainUrl) || epUrl.contains("/anime/")) {
+                        return@mapNotNull null
+                    }
+                    if (!epSlug.startsWith(seriesSlug)) return@mapNotNull null
+                    val num = Regex("(?i)episode[- ]0*(\\d+)")
+                        .find(epSlug)?.groupValues?.get(1)?.toIntOrNull() ?: 1
+                    Triple(num, epUrl, "Episode $num")
+                }
+            episodes = matching(doc)
+            if (episodes.isEmpty()) {
+                try {
+                    episodes = matching(
+                        fetch("$mainUrl/?s=${URLEncoder.encode(title, "UTF-8")}")
+                    )
+                } catch (e: Exception) {
+                    if (e is CancellationException) throw e
+                }
+            }
         }
         episodes = episodes.distinctBy { it.second }
             .sortedWith(compareBy({ it.first }, { it.third }))
@@ -398,6 +455,23 @@ class AnoboyProvider : MainAPI() {
         if (href.contains("blogger.com/video.g")) {
             if (emitBlogger(href, label, quality, emit)) return true
         }
+        // Abyss/Hydrax embeds (movie server on Anoboy) need the dedicated
+        // extractor ported from Lk21; built-ins return nothing for them.
+        val host = runCatching { java.net.URI(href).host.orEmpty() }.getOrDefault("")
+        if (AbyssPlayer.isAbyssHost(host)) {
+            val ok = try {
+                withTimeoutOrNull(25_000) {
+                    AbyssPlayer.extract(label, href, pageUrl, subtitleCallback) { emit(it) }
+                } ?: false
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                false
+            }
+            if (ok) return true
+        }
+        // Generic embed scrape (upbolt / turbovidhls / filedon / ...):
+        // fetch the embed page and lift direct HLS/mp4 URLs out of it.
+        if (emitEmbedScrape(href, label, quality, pageUrl, emit)) return true
         val path = href.substringBefore("?").lowercase()
         if (listOf(".m3u8", ".mp4", ".mkv", ".webm").any { path.endsWith(it) }) {
             return emit(
@@ -426,6 +500,53 @@ class AnoboyProvider : MainAPI() {
             if (e is CancellationException) throw e
             false
         }
+    }
+
+    private suspend fun emitEmbedScrape(
+        embed: String,
+        label: String,
+        quality: Int,
+        pageUrl: String,
+        emit: (ExtractorLink) -> Boolean,
+    ): Boolean {
+        if (embed.contains("pixeldrain.com") || embed.contains("gofile.io")) return false
+        val text = try {
+            withTimeoutOrNull(12_000) {
+                app.get(
+                    embed,
+                    headers = mapOf("User-Agent" to ua, "Referer" to pageUrl),
+                    timeout = 12L,
+                ).text
+            } ?: return false
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            return false
+        }
+        if (text.contains("Just a moment") || text.contains("cf-challenge")) return false
+        val unescaped = text.replace("\\/", "/").replace("&amp;", "&")
+        val urls = Regex("""https?://[^\s"'<>\\]+\.(?:m3u8|mp4)(?:\?[^\s"'<>\\]*)?""")
+            .findAll(unescaped).map { it.value }.distinct().take(6).toList()
+        var any = false
+        for (streamUrl in urls) {
+            val emitted = emit(
+                newExtractorLink(
+                    source = name,
+                    name = "$label Embed",
+                    url = streamUrl,
+                    type = if (streamUrl.contains(".m3u8")) {
+                        ExtractorLinkType.M3U8
+                    } else {
+                        ExtractorLinkType.VIDEO
+                    },
+                ) {
+                    this.quality = quality
+                    referer = embed
+                    headers = mapOf("User-Agent" to ua, "Referer" to embed)
+                }
+            )
+            any = emitted || any
+        }
+        return any
     }
 
     /**
