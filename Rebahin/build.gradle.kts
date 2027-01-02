@@ -1,4 +1,4 @@
-version = 2
+version = 3
 
 cloudstream {
     description = "Rebahin - Film & Series Sub Indo"
@@ -10,5 +10,5 @@ cloudstream {
         "AsianDrama"
     )
     language = "id"
-    iconUrl = "https://rebahinxxi3.website/favicon.ico"
+    iconUrl = "https://rebahin21.media/favicon.ico"
 }
