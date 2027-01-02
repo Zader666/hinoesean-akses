@@ -469,13 +469,17 @@ class RebahinProvider : MainAPI() {
             ?: doc.selectFirst(".year, .date, span.year")?.text()
                 ?.let { Regex("""(19|20)\d{2}""").find(it)?.value?.toIntOrNull() }
         val title = cleanTitle(rawTitle).ifEmpty { rawTitle }
-        val poster: String? = doc.selectFirst("meta[property=og:image]")?.attr("content")
+        var poster: String? = doc.selectFirst("meta[property=og:image]")?.attr("content")
             ?.takeIf { it.startsWith("http") }
-            ?: doc.selectFirst(".poster img, .thumb img, .sheader img")?.let { img ->
-                listOf("data-src", "src").firstNotNullOfOrNull { attr ->
+        if (poster == null) {
+            val img: Element? = doc.selectFirst(".poster img, .thumb img, .sheader img")
+            if (img != null) {
+                val raw = listOf("data-src", "src").firstNotNullOfOrNull { attr ->
                     img.attr(attr).trim().takeIf { it.isNotBlank() }
-                }?.let { resolveAgainst(host, it) }
+                }
+                if (raw != null) poster = resolveAgainst(host, raw)
             }
+        }
         val plot = doc.selectFirst("meta[property=og:description]")?.attr("content")
             ?.trim()?.ifBlank { null }
             ?: doc.selectFirst(".synopsis, .entry-content p, .desc, .wp-content p")
