@@ -21,12 +21,19 @@ import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.loadExtractor
 import com.lagradost.cloudstream3.utils.newExtractorLink
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import java.net.URI
 import java.net.URLEncoder
+import java.util.Collections
 
 /**
  * LK21 (tv14.lk21official.cc) — film & series sub Indo.
@@ -95,7 +102,8 @@ class Lk21Provider : MainAPI() {
         val title = selectFirst("h3.poster-title")?.text()?.trim()?.ifBlank { null }
             ?: link.attr("title").trim().ifBlank { return null }
         val img = selectFirst("img")
-        val poster = (img?.attr("data-src")?.ifBlank { null } ?: img?.attr("src"))
+        val poster = (img?.attr("data-src")?.takeIf { it.startsWith("http") }
+            ?: img?.attr("src"))
             ?.let { resolveUrl(it) }?.takeIf { it.startsWith("http") }
         val year = selectFirst("span.year")?.text()?.trim()?.toIntOrNull()
         val score = selectFirst("span[itemprop=ratingValue]")?.text()?.trim()
@@ -124,8 +132,11 @@ class Lk21Provider : MainAPI() {
         val items = doc.select("div.gallery-grid article, ul.gallery-grid article, main article, article")
             .mapNotNull { it.toCard() }
             .distinctBy { it.url }
-        val hasNext = doc.select("ul.pagination a[href]")
-            .any { it.attr("href").contains("/page/${page + 1}") }
+        val hasNext = doc.select("ul.pagination a[href], a[rel=next]")
+            .any {
+                it.attr("rel") == "next" ||
+                    it.attr("href").contains("/page/${page + 1}")
+            }
         return newHomePageResponse(request.name, items, hasNext)
     }
 
@@ -144,14 +155,17 @@ class Lk21Provider : MainAPI() {
         val data = JSONObject(text).optJSONArray("data") ?: return emptyList()
         return (0 until data.length()).mapNotNull { i ->
             val item = data.optJSONObject(i) ?: return@mapNotNull null
-            val slug = item.optString("slug").ifBlank { return@mapNotNull null }
+            val slug = item.optString("slug").trim('/').ifBlank { return@mapNotNull null }
             val title = item.optString("title")
                 .replace(Regex("""\s*-\s*Series$"""), "")
                 .replace(Regex("""\s*\(\d{4}\)\s*$"""), "")
                 .trim()
             if (title.isEmpty()) return@mapNotNull null
             val poster = item.optString("poster").ifBlank { null }
-                ?.let { "https://poster.assetsy.de/wp-content/uploads/$it" }
+                ?.let {
+                    if (it.startsWith("http")) it
+                    else "https://poster.assetsy.de/wp-content/uploads/${it.trimStart('/')}"
+                }
             val year = item.optInt("year").takeIf { it > 0 }
             val score = item.optDouble("rating")
                 .takeIf { !it.isNaN() && it > 0 }?.let { Score.from(it, 10) }
@@ -185,7 +199,12 @@ class Lk21Provider : MainAPI() {
         ) {
             doc.selectFirst("a:has(i.fa-info-circled)")?.attr("href")
                 ?.takeIf { it.isNotBlank() }
-                ?.let { doc = fetch(resolveUrl(it)) }
+                ?.let { resolveUrl(it) }
+                ?.takeIf {
+                    it.startsWith(mainUrl) &&
+                        it.trimEnd('/') != url.trimEnd('/')
+                }
+                ?.let { doc = fetch(it) }
         }
         val pageUrl = doc.selectFirst("meta[property=og:url]")?.attr("content")
             ?.takeIf { it.startsWith("http") } ?: url
@@ -228,7 +247,8 @@ class Lk21Provider : MainAPI() {
                 name = episode?.let { "Episode $it" }
                 posterUrl = poster
             }
-        }.sortedWith(compareBy({ it.season ?: 0 }, { it.episode ?: 0 })).toList()
+        }.distinctBy { it.data }
+            .sortedWith(compareBy({ it.season ?: 0 }, { it.episode ?: 0 })).toList()
 
         return newTvSeriesLoadResponse(title, pageUrl, TvType.TvSeries, episodes) {
             posterUrl = poster
@@ -263,23 +283,53 @@ class Lk21Provider : MainAPI() {
             .filterNot { (label, url) -> isCaptchaServer(label, url) }
             .sortedBy { (label, _) -> serverRank(label) }
 
-        // Collect first, then emit deduped in reliability order, so a
-        // fast-but-flaky server cannot jump ahead of P2P/HYDRAX and the
-        // same file never appears twice under two server names.
-        val collected = mutableListOf<Pair<Int, ExtractorLink>>()
-        for ((label, url) in players) {
-            runCatching {
-                extractPlayer(label, url, subtitleCallback) { link ->
-                    collected.add(serverRank(label) to link)
+        // Resolve servers in parallel (each capped), collect first, then
+        // emit deduped in reliability order, so a fast-but-flaky server
+        // cannot jump ahead of P2P/HYDRAX, one slow server cannot stall
+        // the rest, and the same file never appears twice under two
+        // server names. Abyss proxy URLs are random per registration, so
+        // those dedupe by name+quality instead of URL. Subtitles are
+        // collected and deduped too (two HYDRAX entries emit the same set).
+        val collected = Collections.synchronizedList(
+            mutableListOf<Pair<Int, ExtractorLink>>()
+        )
+        val collectedSubs = Collections.synchronizedList(
+            mutableListOf<SubtitleFile>()
+        )
+        coroutineScope {
+            players.map { (label, url) ->
+                async(Dispatchers.IO) {
+                    withTimeoutOrNull(SERVER_TIMEOUT_MS) {
+                        try {
+                            extractPlayer(
+                                label,
+                                url,
+                                isCasting,
+                                { sub -> collectedSubs.add(sub) },
+                            ) { link ->
+                                collected.add(serverRank(label) to link)
+                            }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            // One dead server must not kill the others.
+                        }
+                    }
                 }
-            }
+            }.awaitAll()
         }
+        collectedSubs.distinctBy { it.url }.forEach(subtitleCallback)
         val seen = mutableSetOf<String>()
         var found = false
         collected
             .sortedWith(compareBy({ it.first }, { -it.second.quality }))
             .forEach { (_, link) ->
-                if (seen.add(link.url)) {
+                val key = if (link.url.startsWith("http://127.0.0.1")) {
+                    "proxy|${link.name}|${link.quality}"
+                } else {
+                    link.url
+                }
+                if (seen.add(key)) {
                     callback(link)
                     found = true
                 }
@@ -306,6 +356,7 @@ class Lk21Provider : MainAPI() {
     private suspend fun extractPlayer(
         label: String,
         url: String,
+        isCasting: Boolean,
         subtitleCallback: (SubtitleFile) -> Unit,
         emit: (ExtractorLink) -> Unit,
     ): Boolean {
@@ -318,10 +369,28 @@ class Lk21Provider : MainAPI() {
         val embedHost = runCatching { URI(embed).host }.getOrNull().orEmpty().lowercase()
         return when {
             // HYDRAX: Abyss embed, not covered by the built-in extractors.
-            AbyssPlayer.isAbyssHost(embedHost) ->
-                AbyssPlayer.extract(label, embed, "https://videonode.de/", subtitleCallback, emit) ||
-                    loadExtractor(embed, "https://videonode.de/", subtitleCallback, emit)
-            embedHost.contains("playcdn") -> playcdn(label, embed, emit)
+            // A throwing extract (bad datas blob) must still fall back to
+            // loadExtractor; loopback proxy links are useless when casting
+            // (127.0.0.1 is the TV), so casting goes straight to it.
+            AbyssPlayer.isAbyssHost(embedHost) -> {
+                val extracted = if (isCasting) {
+                    false
+                } else {
+                    runCatching {
+                        AbyssPlayer.extract(
+                            label, embed, "https://videonode.de/",
+                            subtitleCallback, emit,
+                        )
+                    }.getOrDefault(false)
+                }
+                extracted ||
+                    runCatching {
+                        loadExtractor(embed, "https://videonode.de/", subtitleCallback, emit)
+                    }.getOrDefault(false)
+            }
+            embedHost.contains("playcdn") ->
+                runCatching { playcdn(label, embed, emit) }.getOrDefault(false) ||
+                    scrapeEmbedPage(label, embed, emit)
             embed.contains(".m3u8", true) -> {
                 emit(
                     newExtractorLink(name, "$name $label", embed, ExtractorLinkType.M3U8) {
@@ -338,8 +407,9 @@ class Lk21Provider : MainAPI() {
                 )
                 true
             }
-            else -> loadExtractor(embed, "https://videonode.de/", subtitleCallback, emit) ||
-                scrapeEmbedPage(label, embed, emit)
+            else -> runCatching {
+                loadExtractor(embed, "https://videonode.de/", subtitleCallback, emit)
+            }.getOrDefault(false) || scrapeEmbedPage(label, embed, emit)
         }
     }
 
@@ -359,8 +429,11 @@ class Lk21Provider : MainAPI() {
         }.getOrNull() ?: return false
         val file = Regex(
             """(?:file|src|source)\s*[:=]\s*["']([^"']+\.(?:m3u8|mp4)[^"']*)["']"""
-        ).find(html)?.groupValues?.get(1)?.replace("\\/", "/") ?: return false
-        val fileUrl = resolveUrl(file)
+        ).find(html)?.groupValues?.get(1)
+            ?.replace("\\/", "/")?.replace("&amp;", "&") ?: return false
+        // Relative file URLs belong to the embed host, not to LK21.
+        val fileUrl = runCatching { URI(embed).resolve(file).toString() }
+            .getOrNull()?.takeIf { it.startsWith("http") } ?: resolveUrl(file)
         if (!fileUrl.startsWith("http")) return false
         emit(
             newExtractorLink(
@@ -394,9 +467,13 @@ class Lk21Provider : MainAPI() {
             ),
             timeout = 15L,
         ).text
-        val embed = JSONObject(json).optString("embedUrl").ifBlank { null }
-            ?: Regex("""https?://[^"\s]+""").find(json)?.value
-        return embed?.let { resolveUrl(it) }
+        // The gateway usually answers JSON, but a non-JSON body must not
+        // kill the regex fallback (JSONObject would throw before it).
+        val embed = runCatching {
+            JSONObject(json).optString("embedUrl").ifBlank { null }
+        }.getOrNull()
+            ?: Regex("""https?://[^"\s<>]+""").find(json)?.value
+        return embed?.replace("\\/", "/")?.let { resolveUrl(it) }
     }
 
     private suspend fun playcdn(
