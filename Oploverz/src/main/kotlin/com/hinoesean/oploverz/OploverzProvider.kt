@@ -299,11 +299,21 @@ class OploverzProvider : MainAPI() {
 
     private data class Mirror(val url: String, val server: String, val quality: Int)
 
+    /** "Filedon" + 720 -> "Filedon 720p"; never repeats the quality. */
+    private fun displayName(base: String, quality: Int): String {
+        val clean = base.trim().replace(Regex("\\s+"), " ")
+        if (quality == Qualities.Unknown.value || quality <= 0) return clean
+        val label = "${quality}p"
+        return if (clean.contains(label, true)) clean else "$clean $label"
+    }
+
     private class EmitState {
         val emitted = AtomicInteger(0)
         val firstAt = AtomicLong(0L)
         val closed = AtomicBoolean(false)
         private val seen: MutableSet<String> =
+            Collections.synchronizedSet(mutableSetOf<String>())
+        private val seenNames: MutableSet<String> =
             Collections.synchronizedSet(mutableSetOf<String>())
         private val lock = Any()
         val fallbacks: MutableList<ExtractorLink> =
@@ -329,6 +339,11 @@ class OploverzProvider : MainAPI() {
             synchronized(lock) {
                 if (closed.get()) return false
                 if (!seen.add(link.url)) return false
+                // Same display name + quality = same file offered twice
+                // (e.g. Filedon embed + download view of one id).
+                if (!seenNames.add("${link.name.lowercase()}|${link.quality}")) {
+                    return false
+                }
                 callback(link)
                 if (emitted.incrementAndGet() == 1) {
                     firstAt.set(System.currentTimeMillis())
@@ -404,49 +419,87 @@ class OploverzProvider : MainAPI() {
             .replace("\\/", "/").replace("&quot;", "\"").replace("&amp;", "&")
         val mirrors = mutableListOf<Mirror>()
         val seen = mutableSetOf<String>()
-        fun add(url: String, server: String) {
+        fun hostLabel(url: String): String = when {
+            url.contains("filedon.co") -> "Filedon"
+            url.contains("abyssplayer.com") || url.contains("hydrax") -> "Abyss"
+            url.contains("blogger.com") -> "Blogger"
+            url.contains("gofile.io") -> "GoFile"
+            url.contains("pixeldrain.com") -> "PixelDrain"
+            url.contains("acefile.co") -> "AceFile"
+            url.contains("upbolt.to") -> "Upbolt"
+            url.contains("4meplayer.pro") -> "4MePlayer"
+            else -> "Server"
+        }
+        fun add(url: String, label: String, qualityHint: Int = Qualities.Unknown.value) {
             val clean = url.trim().trimEnd('"', ',', ']', ')')
-            if (!clean.startsWith("http") || !seen.add(clean)) return
+            if (!clean.startsWith("http")) return
             // Vikingfile download is captcha-gated; safelinks skipped.
             if (listOf(
                     "vikingfile.com", "vik1ngf1le", "sfe.ad", "sfl.gl",
                     "ouo.io", "ouo.press", "shrinkme", "linkvertise",
                 ).any { clean.contains(it, true) }
             ) return
-            mirrors.add(Mirror(clean, server, getQualityFromName(clean)))
+            // Filedon embed (stream) and view (download) of one id are
+            // the same file; keep only the first (stream) entry.
+            val filedonId = Regex("""filedon\.co/(?:embed|view)/([A-Za-z0-9]+)""")
+                .find(clean)?.groupValues?.get(1)
+            val key = if (filedonId != null) "filedon:$filedonId" else clean
+            if (!seen.add(key)) return
+            val quality = qualityHint.takeIf { it != Qualities.Unknown.value }
+                ?: getQualityFromName(label).takeIf { it != Qualities.Unknown.value }
+                ?: getQualityFromName(clean)
+            mirrors.add(Mirror(clean, label, quality))
         }
-        // streamUrl entries in the SSR payload use UNQUOTED keys:
-        // streamUrl:[{source:"HD",url:"https://player.abyssplayer.com/..."}]
-        // (Seitokai ep8, verified 2027-01-02). Quoted JSON keys also occur,
-        // so the quotes around key names are optional in these patterns.
+        // streamUrl entries use UNQUOTED keys, e.g.
+        // streamUrl:[{source:"Nonton Online 480p",url:"https://filedon.co/embed/..."}]
+        // (Zombie ep1, Seitokai ep8 Abyss source:"HD"; verified
+        // 2027-01-02). Quality from the source label, display host
+        // from the URL itself, so names never double ("Filedon Filedon").
         Regex(""""?source"?\s*:\s*"([^"]+)"\s*,\s*"?url"?\s*:\s*"(https?://[^"]+)"""")
-            .findAll(unescaped).forEach { add(it.groupValues[2], it.groupValues[1]) }
-        // download_links entries: {host:"FILEDON",url:"..."} with the
-        // quality in the enclosing resolutions block; approximate quality
-        // from the nearest preceding quality:"NNNp".
+            .findAll(unescaped).forEach { match ->
+                val source = match.groupValues[1]
+                val url = match.groupValues[2]
+                val label = hostLabel(url) +
+                    if (source.contains("mkv", true) || source.contains("x265", true)) {
+                        " MKV"
+                    } else {
+                        ""
+                    }
+                add(url, label, getQualityFromName(source))
+            }
+        // download_links entries: {host:"FILEDON",url:"..."} inside
+        // {format:"mp4"|"mkv | versi hemat",resolutions:[{quality:"480p",
+        // download_links:[...]}]}. Verified Zombie ep1: mp4 480p/720p
+        // and x265 mkv 480p/720p are four different files/sizes.
         Regex(""""?host"?\s*:\s*"([^"]+)"\s*,\s*"?url"?\s*:\s*"(https?://[^"]+)"""")
             .findAll(unescaped).forEach { match ->
                 val before = unescaped.substring(
-                    maxOf(0, match.range.first - 200), match.range.first,
+                    maxOf(0, match.range.first - 400), match.range.first,
                 )
-                val quality = Regex(""""?quality"?\s*:\s*"(\d{3,4}p)"""")
+                val quality = Regex(""""?quality"?\s*:\s*"(\d{3,4})p"""")
+                    .findAll(before).lastOrNull()?.groupValues?.get(1)?.toIntOrNull()
+                    ?: Qualities.Unknown.value
+                val format = Regex(""""?format"?\s*:\s*"([^"]+)"""")
                     .findAll(before).lastOrNull()?.groupValues?.get(1).orEmpty()
-                val host = match.groupValues[1].lowercase()
-                    .replaceFirstChar { it.uppercase() }
-                add(match.groupValues[2], "$host $quality".trim())
+                val url = match.groupValues[2]
+                val label = hostLabel(url) +
+                    if (format.contains("mkv", true) || format.contains("x265", true)) {
+                        " MKV"
+                    } else {
+                        ""
+                    }
+                add(url, label, quality)
             }
         // Any other known host URL on the page (Blogger/GoFile/PixelDrain).
         Regex("""https?://[^\s"'<>\\]+""").findAll(unescaped).forEach { match ->
             val url = match.value
-            when {
-                url.contains("blogger.com/video.g") -> add(url, "Blogger")
-                url.contains("gofile.io/d/") -> add(url, "GoFile")
-                url.contains("pixeldrain.com/") -> add(url, "PixelDrain")
-                url.contains("filedon.co/") -> add(url, "Filedon")
-                url.contains("acefile.co/") -> add(url, "AceFile")
-                url.contains("abyssplayer.com/") -> add(url, "Abyss")
-                url.contains("upbolt.to/") -> add(url, "Upbolt")
-                url.contains("4meplayer.pro/") -> add(url, "4MePlayer")
+            if (listOf(
+                    "blogger.com/video.g", "gofile.io/d/", "pixeldrain.com/",
+                    "filedon.co/", "acefile.co/", "abyssplayer.com/",
+                    "upbolt.to/", "4meplayer.pro/",
+                ).any { url.contains(it) }
+            ) {
+                add(url, hostLabel(url))
             }
         }
         return mirrors
@@ -554,7 +607,7 @@ class OploverzProvider : MainAPI() {
                     emitValidated(
                         newExtractorLink(
                             source = name,
-                            name = "${mirror.server} PixelDrain",
+                            name = displayName("PixelDrain", mirror.quality),
                             url = "https://pixeldrain.com/api/file/$id?download",
                             type = ExtractorLinkType.VIDEO,
                         ) {
@@ -597,18 +650,27 @@ class OploverzProvider : MainAPI() {
         for (link in synchronized(collected) { collected.toList() }
             .distinctBy { it.url }.take(12)) {
             if (state.closed.get()) break
+            val quality = if (link.quality != Qualities.Unknown.value) {
+                link.quality
+            } else {
+                mirror.quality
+            }
+            val linkLabel = link.name.trim()
             val renamed = newExtractorLink(
                 source = name,
-                name = if (link.name.isBlank()) mirror.server
-                else "${mirror.server} ${link.name}",
+                name = when {
+                    linkLabel.isBlank() ||
+                        linkLabel.equals(mirror.server, true) ||
+                        mirror.server.contains(linkLabel, true) ->
+                        displayName(mirror.server, quality)
+                    linkLabel.startsWith(mirror.server, true) ->
+                        displayName(linkLabel, quality)
+                    else -> displayName("${mirror.server} $linkLabel", quality)
+                },
                 url = link.url,
                 type = link.type,
             ) {
-                quality = if (link.quality != Qualities.Unknown.value) {
-                    link.quality
-                } else {
-                    mirror.quality
-                }
+                this.quality = quality
                 headers = link.headers
                 referer = link.referer
             }
@@ -653,10 +715,18 @@ class OploverzProvider : MainAPI() {
                 Regex("""https?://[^\s"'<>\\?]+?\.(?:mp4|mkv|m3u8)(?:\?[^\s"'<>\\]*)?""")
                     .findAll(unescaped).map { it.value.trimEnd('"', ',', ']') }
             ).distinct().toList()
-        val fileQuality = Regex(""""name"\s*:\s*"([^"]*\d{3,4}p[^"]*)"""")
-            .find(unescaped)?.groupValues?.get(1)
-            ?.let { getQualityFromName(it) }
-            ?.takeIf { it != Qualities.Unknown.value }
+        val fileName = Regex(""""name"\s*:\s*"([^"]+\.(?:mp4|mkv))"""")
+            .find(unescaped)?.groupValues?.get(1).orEmpty()
+        val fileQuality = getQualityFromName(fileName)
+            .takeIf { it != Qualities.Unknown.value }
+        val baseLabel = if (
+            (fileName.contains("mkv", true) || fileName.contains("x265", true)) &&
+            !mirror.server.contains("MKV", true)
+        ) {
+            "${mirror.server} MKV"
+        } else {
+            mirror.server
+        }
         var any = false
         for (streamUrl in streams.take(3)) {
             val quality = getQualityFromName(streamUrl).takeIf {
@@ -665,7 +735,7 @@ class OploverzProvider : MainAPI() {
             val emitted = emitValidated(
                 newExtractorLink(
                     source = name,
-                    name = "Filedon ${mirror.server}".trim(),
+                    name = displayName(baseLabel, quality),
                     url = streamUrl,
                     type = if (streamUrl.contains(".m3u8", true)) {
                         ExtractorLinkType.M3U8
@@ -725,7 +795,7 @@ class OploverzProvider : MainAPI() {
             val emitted = state.tryEmit(
                 newExtractorLink(
                     source = name,
-                    name = "${mirror.server} Blogger",
+                    name = displayName("Blogger", itagQuality),
                     url = streamUrl,
                     type = ExtractorLinkType.VIDEO,
                 ) {
@@ -777,7 +847,7 @@ class OploverzProvider : MainAPI() {
                 val emitted = state.tryEmit(
                     newExtractorLink(
                         source = name,
-                        name = "GoFile",
+                        name = displayName("GoFile", getQualityFromName(fileName)),
                         url = link,
                         type = if (fileName.contains(".m3u8", true)) {
                             ExtractorLinkType.M3U8
