@@ -163,21 +163,44 @@ class LendriveProvider : MainAPI() {
             "List Donghua x265/HEVC",
         )
         // Walk headings and cards in document order; cards belong to the
-        // most recent known section heading.
+        // most recent known section heading. Card titles are also <h2>
+        // inside article.bs — those must not reset the current section
+        // (that bug left exactly one card per section on the phone).
         val bySection = linkedMapOf<String, MutableList<SearchResponse>>()
         var current: String? = null
         for (element in doc.select("h2, h3, article.bs")) {
             if (element.tagName() != "article") {
+                if (element.parents().any { it.hasClass("bs") }) continue
                 val text = element.text().trim()
-                current = sectionNames.firstOrNull {
+                val matched = sectionNames.firstOrNull {
                     text.equals(it, true) || text.contains(it, true)
                 }
+                if (matched != null) current = matched
                 continue
             }
             val section = current ?: continue
             val card = cardFrom(element) ?: continue
             val list = bySection.getOrPut(section) { mutableListOf() }
             if (list.none { it.url == card.url }) list.add(card)
+        }
+        // Top up thin sections from their category/list pages.
+        val supplements = mapOf(
+            "List Batch/Complete x265/HEVC" to "$mainUrl/complete/",
+            "List Movie x265/HEVC" to "$mainUrl/movie/",
+            "List Donghua x265/HEVC" to "$mainUrl/donghua/",
+            "Latest Release" to "$mainUrl/anime/?status=&type=&order=update",
+        )
+        for ((section, url) in supplements) {
+            val list = bySection.getOrPut(section) { mutableListOf() }
+            if (list.size >= 12) continue
+            runCatching {
+                withTimeoutOrNull(20_000) {
+                    for (card in cardsIn(fetch(url).body())) {
+                        if (list.size >= 30) break
+                        if (list.none { it.url == card.url }) list.add(card)
+                    }
+                }
+            }
         }
         var lists = sectionNames.mapNotNull { name ->
             val cards = bySection[name].orEmpty().take(30)
