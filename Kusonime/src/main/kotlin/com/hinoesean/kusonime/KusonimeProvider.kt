@@ -210,11 +210,35 @@ class KusonimeProvider : MainAPI() {
             }
         val title = cleanTitle(rawTitle)
         if (title.isEmpty()) return null
-        val poster = doc.select("img").firstNotNullOfOrNull { img ->
-            posterOf(img.parent() ?: img)?.takeIf { it.contains("/posters/") }
-        } ?: posterUrl(
+        // Banner bug fix (v3): the old scan took the first /posters/ image
+        // reachable from any img parent, which could be a recommendation
+        // card, so the same banner showed on different titles. The site
+        // itself serves a correct per-title poster (alt="<title>" /
+        // alt="Latar <title>", file /posters/<slug>.jpg, verified live
+        // 2027-01-02) and a per-slug og-image; match both to this slug
+        // and reject anything else instead of showing a wrong banner.
+        val slug = url.substringAfter("/series/").trim('/').substringBefore("?")
+        val ogImage = posterUrl(
             doc.select("meta[property=og:image]").firstOrNull()?.attr("content")
-        )
+        )?.takeIf { slug.isEmpty() || it.contains("slug=$slug") }
+        val poster = doc.select("img").firstNotNullOfOrNull { img ->
+            val alt = img.attr("alt").trim()
+            if (alt != title && alt != "Latar $title") {
+                null
+            } else {
+                listOf("src", "data-src", "data-lazy-src")
+                    .firstNotNullOfOrNull { attr -> posterUrl(img.attr(attr)) }
+                    ?.takeIf {
+                        it.contains("/posters/") &&
+                            (slug.isEmpty() || it.contains("/posters/$slug."))
+                    }
+            }
+        } ?: doc.select("img").firstNotNullOfOrNull { img ->
+            listOf("src", "data-src", "data-lazy-src")
+                .firstNotNullOfOrNull { attr -> posterUrl(img.attr(attr)) }
+                ?.takeIf { slug.isNotEmpty() && it.contains("/posters/$slug.") }
+        } ?: ogImage
+        val background = ogImage ?: poster
         val plot = doc.select("meta[property=og:description]").firstOrNull()
             ?.attr("content")?.trim()?.takeIf { it.isNotBlank() }
         val tags = doc.select("a[href^=/genre/]").map { it.text().trim() }
@@ -253,12 +277,14 @@ class KusonimeProvider : MainAPI() {
                 episodes.firstOrNull()?.data ?: url,
             ) {
                 posterUrl = poster
+                backgroundPosterUrl = background
                 this.plot = plot
                 this.tags = tags
             }
         } else {
             newTvSeriesLoadResponse(title, url, TvType.Anime, episodes) {
                 posterUrl = poster
+                backgroundPosterUrl = background
                 this.plot = plot
                 this.tags = tags
                 showStatus = status
@@ -318,7 +344,10 @@ class KusonimeProvider : MainAPI() {
             if (listOf(
                     "blogger.com/video.g", "vkspeed.com", "xtwap", "pixeldrain.com",
                     "gofile.io/d/", "acefile.co", "buzzheavier.com", "mirrored.to",
-                    "mediafire.com", "krakenfiles.com",
+                    "mediafire.com", "krakenfiles.com", "filemoon", "streamwish",
+                    "vidhide", "dood", "mp4upload", "yourupload", "streamtape",
+                    "mixdrop", "voe.sx", "filelions", "uqload", "streamruby",
+                    "luluvdo", "playhide", "embedwish",
                 ).any { url.contains(it, true) } ||
                 listOf(".mp4", ".mkv", ".m3u8").any {
                     url.substringBefore("?").endsWith(it, true)
@@ -336,6 +365,9 @@ class KusonimeProvider : MainAPI() {
                 "pixeldrain.com", "gofile.io", "acefile.co",
                 "buzzheavier.com", "mirrored.to", "mediafire.com",
                 "blogger.com", "vkspeed.com", "xtwap", "krakenfiles.com",
+                "filemoon", "streamwish", "vidhide", "dood", "mp4upload",
+                "yourupload", "streamtape", "mixdrop", "voe.sx", "filelions",
+                "uqload", "streamruby", "luluvdo", "playhide", "embedwish",
             ).firstOrNull { href.contains(it, true) }
                 ?: if (Regex("(360|480|720|1080)p").containsMatchIn(anchor.text()) ||
                     listOf(".mp4", ".mkv", ".m3u8").any {
@@ -574,12 +606,12 @@ class KusonimeProvider : MainAPI() {
                 }
             }
             val startedAt = System.currentTimeMillis()
-            val deadline = startedAt + 45_000
+            val deadline = startedAt + 35_000
             while (jobs.any { it.isActive } && System.currentTimeMillis() < deadline) {
                 val now = System.currentTimeMillis()
                 val first = state.firstAt.get()
                 if (first > 0L && now - first > 4_000) break
-                if (first == 0L && now - startedAt > 20_000 &&
+                if (first == 0L && now - startedAt > 12_000 &&
                     state.fallbacks.isNotEmpty()
                 ) {
                     state.emitFallbacks(callback)
@@ -678,18 +710,16 @@ class KusonimeProvider : MainAPI() {
                 )
 
                 else -> {
-                    val viaExtractor = loadExtractorSafe(
+                    // Player pages (xtwap etc.): scrape stream URLs first;
+                    // the built-in extractor can burn its whole timeout on
+                    // a 403 player page before scraping ever runs (v3).
+                    val scraped = extractPageStreams(
+                        iframe, pageUrl, server, quality, state, callback,
+                        subtitleCallback, depth,
+                    )
+                    scraped || loadExtractorSafe(
                         iframe, pageUrl, server, quality, state, subtitleCallback, callback,
                     )
-                    if (viaExtractor) {
-                        true
-                    } else {
-                        // Same-site / generic player page: scrape stream URLs.
-                        extractPageStreams(
-                            iframe, pageUrl, server, quality, state, callback,
-                            subtitleCallback, depth,
-                        )
-                    }
                 }
             }
         } catch (e: Exception) {
@@ -741,7 +771,7 @@ class KusonimeProvider : MainAPI() {
                 "18", "34", "43" -> Qualities.P360.value
                 else -> quality
             }
-            val emitted = emitValidated(
+            val emitted = state.tryEmit(
                 newExtractorLink(
                     source = name,
                     name = "$server Blogger",
@@ -752,7 +782,7 @@ class KusonimeProvider : MainAPI() {
                     this.quality = itagQuality
                     headers = mapOf("User-Agent" to ua)
                 },
-                state, callback,
+                callback,
             )
             any = emitted || any
         }
@@ -965,7 +995,7 @@ class KusonimeProvider : MainAPI() {
             ).text
             val children = JSONObject(text).optJSONObject("data")
                 ?.optJSONObject("children") ?: return false
-            var emitted = false
+            val files = mutableListOf<Pair<String, String>>()
             for (key in children.keys()) {
                 val file = children.optJSONObject(key) ?: continue
                 if (file.optString("type") != "file") continue
@@ -975,7 +1005,13 @@ class KusonimeProvider : MainAPI() {
                 if (listOf(".mp4", ".mkv", ".webm", ".m3u8")
                         .none { fileName.contains(it, true) }
                 ) continue
-                val ok = emitValidated(
+                files.add(fileName to link)
+            }
+            var emitted = false
+            for ((fileName, link) in files
+                .sortedByDescending { getQualityFromName(it.first) }.take(4)
+            ) {
+                val ok = state.tryEmit(
                     newExtractorLink(
                         source = name,
                         name = "GoFile",
@@ -992,7 +1028,7 @@ class KusonimeProvider : MainAPI() {
                             "Cookie" to "accountToken=$token",
                         )
                     },
-                    state, callback,
+                    callback,
                 )
                 emitted = ok || emitted
             }
