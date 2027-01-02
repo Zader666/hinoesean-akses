@@ -21,17 +21,21 @@ import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.getQualityFromName
 import com.lagradost.cloudstream3.utils.loadExtractor
 import com.lagradost.cloudstream3.utils.newExtractorLink
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONObject
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import java.net.URLEncoder
+import java.security.MessageDigest
 
 /**
  * Alqanime (alqanime.net) — WordPress anime batch site, Indonesian subtitles.
  * No streaming embed: each title page lists per-episode download links
  * (AceFile / MediaFire / PixelDrain / GoFile) grouped by resolution in
- * `.soraddl` blocks. PixelDrain links resolve to a direct file URL; the
- * other hosts go through CloudStream's built-in extractors.
+ * `.soraddl` blocks. PixelDrain links resolve to a direct file URL and
+ * GoFile folders are resolved in-provider (guest API); the other hosts go
+ * through CloudStream's built-in extractors.
  *
  * Home/search cards are `article.bs > .bsx > a.tip` with the clean title in
  * `.ntitle`, type in `.typez` and the poster as the card image.
@@ -208,7 +212,12 @@ class AlqanimeProvider : MainAPI() {
     ): Boolean {
         val pageUrl = data.substringBefore("|")
         val episode = data.substringAfter("|", "0").toIntOrNull() ?: 0
-        val doc = fetch(pageUrl)
+        val doc = try {
+            fetch(pageUrl)
+        } catch (e: Exception) {
+            if (e is java.util.concurrent.CancellationException) throw e
+            return false
+        }
         var found = false
         val seen = mutableSetOf<String>()
 
@@ -225,7 +234,14 @@ class AlqanimeProvider : MainAPI() {
                     if (!href.startsWith("http") || href.startsWith(mainUrl)) continue
                     if (!seen.add(href)) continue
                     val label = anchor.text().trim().ifBlank { "Link" }
-                    found = emitHostLink(href, label, quality, subtitleCallback, callback) || found
+                    found = try {
+                        emitHostLink(
+                            href, label, quality, episode, subtitleCallback, callback,
+                        )
+                    } catch (e: Exception) {
+                        if (e is java.util.concurrent.CancellationException) throw e
+                        false
+                    } || found
                 }
             }
         }
@@ -236,9 +252,19 @@ class AlqanimeProvider : MainAPI() {
         href: String,
         label: String,
         quality: Int,
+        episode: Int,
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit,
     ): Boolean {
+        // GoFile: resolve it here. Some titles (e.g. Monogatari Wazamonogatari,
+        // verified 2027-01-02) list only AceFile (404) + one GoFile folder
+        // shared by every episode/resolution, and CloudStream's GoFile
+        // extractor no longer produces links for it, so those titles showed
+        // "Tidak Ada Tautan" while PixelDrain/MediaFire titles played.
+        if (href.contains("gofile.io/d/")) {
+            if (emitGoFile(href, episode, callback)) return true
+            // Fall through to the built-in extractor as a last resort.
+        }
         // PixelDrain: direct file API.
         Regex("pixeldrain\\.com/(?:u|api/file)/([A-Za-z0-9]+)").find(href)?.let { match ->
             val id = match.groupValues[1]
@@ -255,9 +281,15 @@ class AlqanimeProvider : MainAPI() {
             )
             return true
         }
-        // Direct video files.
-        if (href.contains(".mp4", true) || href.contains(".mkv", true) ||
-            href.contains(".m3u8", true)
+        // Direct video files. File-host pages whose URL merely contains the
+        // file name (MediaFire ".../file.mp4/file") are not direct files;
+        // they belong to the extractors below.
+        val isFileHostPage = listOf(
+            "mediafire.com", "acefile.co", "gofile.io", "pixeldrain.com",
+        ).any { href.contains(it, true) }
+        if (!isFileHostPage &&
+            (href.contains(".mp4", true) || href.contains(".mkv", true) ||
+                href.contains(".m3u8", true))
         ) {
             callback(
                 newExtractorLink(
@@ -280,8 +312,129 @@ class AlqanimeProvider : MainAPI() {
         // goes through CloudStream's built-in extractors.
         return try {
             loadExtractor(href, "$mainUrl/", subtitleCallback, callback)
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            if (e is java.util.concurrent.CancellationException) throw e
             false
         }
+    }
+
+    /**
+     * GoFile public folder -> direct file links, via the same guest flow the
+     * GoFile web client uses: POST /accounts for a guest token, then
+     * GET /contents/{code} with a dynamic X-Website-Token
+     * (sha256 of "UA::en-US::token::4-hour-window::salt"; the old static
+     * token is rejected as error-notPremium). Direct links only serve the
+     * file with the accountToken cookie, so it rides in the link headers.
+     * Verified from the VM 2027-01-02 against the Wazamonogatari folder
+     * (8 files: episodes 01-02 x 360/480/720/1080p, range request 206).
+     */
+    private suspend fun emitGoFile(
+        href: String,
+        episode: Int,
+        callback: (ExtractorLink) -> Unit,
+    ): Boolean {
+        val code = Regex("""gofile\.io/d/([A-Za-z0-9]+)""").find(href)
+            ?.groupValues?.get(1) ?: return false
+        return try {
+            val token = goFileGuestToken() ?: return false
+            val window = System.currentTimeMillis() / 1000 / 14400
+            val websiteToken = sha256Hex("$ua::en-US::$token::$window::12af056dacea0b")
+            val text = app.get(
+                "https://api.gofile.io/contents/$code?cache=true",
+                headers = mapOf(
+                    "User-Agent" to ua,
+                    "X-BL" to "en-US",
+                    "Authorization" to "Bearer $token",
+                    "X-Website-Token" to websiteToken,
+                ),
+                timeout = 15L,
+            ).text
+            val data = JSONObject(text).optJSONObject("data") ?: return false
+            val children = data.optJSONObject("children") ?: return false
+            val files = children.keys().asSequence()
+                .mapNotNull { children.optJSONObject(it) }
+                .filter { it.optString("type") == "file" }
+                .map { it.optString("name") to it.optString("link") }
+                .filter { (fileName, link) ->
+                    link.startsWith("http") &&
+                        listOf(".mp4", ".mkv", ".webm", ".m3u8")
+                            .any { fileName.contains(it, true) }
+                }
+                .toList()
+            if (files.isEmpty()) return false
+            // A folder shared by several episodes names files per episode
+            // ("..._01_720p.mp4"); keep only the chosen episode when such
+            // names exist, otherwise the folder is per-episode already.
+            val episodeFiles = if (episode > 0) {
+                val padded = episode.toString().padStart(2, '0')
+                files.filter { (fileName, _) ->
+                    Regex("""(?i)(?:^|[_\-\s.])(?:ep?|episode)?0*$episode(?:[_\-\s.]|$)""")
+                        .containsMatchIn(fileName) ||
+                        fileName.contains("_${padded}_") ||
+                        fileName.contains("_$padded.")
+                }
+            } else {
+                emptyList()
+            }
+            val chosen = episodeFiles.ifEmpty { files }
+            for ((fileName, link) in chosen) {
+                callback(
+                    newExtractorLink(
+                        source = "Alqanime",
+                        name = "GoFile",
+                        url = link,
+                        type = if (fileName.contains(".m3u8", true)) {
+                            ExtractorLinkType.M3U8
+                        } else {
+                            ExtractorLinkType.VIDEO
+                        },
+                    ) {
+                        this.quality = getQualityFromName(fileName)
+                        headers = mapOf(
+                            "User-Agent" to ua,
+                            "Cookie" to "accountToken=$token",
+                        )
+                    }
+                )
+            }
+            true
+        } catch (e: Exception) {
+            if (e is java.util.concurrent.CancellationException) throw e
+            false
+        }
+    }
+
+    private suspend fun goFileGuestToken(): String? {
+        synchronized(goFileTokenLock) {
+            val cached = goFileToken
+            if (cached != null &&
+                System.currentTimeMillis() - goFileTokenAt < 6 * 60 * 60 * 1000L
+            ) {
+                return cached
+            }
+        }
+        val text = app.post(
+            "https://api.gofile.io/accounts",
+            headers = mapOf("User-Agent" to ua, "X-BL" to "en-US"),
+            requestBody = ByteArray(0).toRequestBody(null),
+            timeout = 15L,
+        ).text
+        val token = JSONObject(text).optJSONObject("data")
+            ?.optString("token")?.takeIf { it.isNotBlank() } ?: return null
+        synchronized(goFileTokenLock) {
+            goFileToken = token
+            goFileTokenAt = System.currentTimeMillis()
+        }
+        return token
+    }
+
+    private fun sha256Hex(input: String): String =
+        MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+
+    private companion object {
+        val goFileTokenLock = Any()
+        var goFileToken: String? = null
+        var goFileTokenAt: Long = 0L
     }
 }
