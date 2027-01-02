@@ -816,7 +816,7 @@ class MovieBoxProvider : MainAPI() {
             } catch (_: Exception) {
                 continue
             }
-            val urls = Regex("""https?://[^"\s]+""").findAll(text)
+            val urls = Regex("""https?://[^"\\s]+""").findAll(text)
                 .map { it.value.replace("\u0026", "&").replace("\/", "/") }
                 .filter { candidate ->
                     (candidate.contains(".mp4", true) ||
