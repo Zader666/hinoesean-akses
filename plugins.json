@@ -23,10 +23,10 @@
     },
     {
         "iconUrl": "https://lendrive.web.id/favicon.ico",
-        "fileHash": "sha256-ef19925a58447dd46d1a06d08bb059d356ecb08e839d9ea85dea789bd72a8c16",
+        "fileHash": "sha256-8c50b020f796aa0d83174f3b9310a3fc52c53adc7525c6a0905c2e04037d3b01",
         "apiVersion": 1,
         "repositoryUrl": "https://github.com/Zader666/hinoesean-akses",
-        "fileSize": 31579,
+        "fileSize": 33631,
         "status": 1,
         "language": "id",
         "authors": [
@@ -37,7 +37,7 @@
             "TvSeries",
             "Movie"
         ],
-        "version": 1,
+        "version": 2,
         "internalName": "Lendrive",
         "description": "Lendrive - Download Anime x265/HEVC Sub Indo",
         "url": "https://raw.githubusercontent.com/Zader666/hinoesean-akses/builds/Lendrive.cs3",
