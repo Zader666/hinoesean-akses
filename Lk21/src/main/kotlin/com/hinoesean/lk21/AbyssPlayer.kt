@@ -105,7 +105,12 @@ object AbyssPlayer {
                 val text = json.optString("label").ifBlank { json.optString("type") }
                 Source(text, qualityOf(text), json.optLong("size", -1L), json)
             }
-            .sortedByDescending { it.quality }
+            // Legacy keeps the first entry per label, so the largest file
+            // of each quality must sort first.
+            .sortedWith(
+                compareByDescending<Source> { it.quality }
+                    .thenByDescending { it.size }
+            )
 
         var found = false
         val seenLabels = mutableSetOf<String>()
@@ -165,8 +170,8 @@ object AbyssPlayer {
         val seen = mutableSetOf<String>()
         for (i in 0 until subs.length()) {
             val sub = subs.optJSONObject(i) ?: continue
-            val slug = sub.optString("slug").ifBlank { continue }
-            val type = sub.optString("type", "srt").ifBlank { "srt" }
+            val slug = sub.optString("slug").trim('/').ifBlank { continue }
+            val type = sub.optString("type", "srt").trim('.', '/').ifBlank { "srt" }
             val lang = when (sub.optString("lang", "id").lowercase()) {
                 "id", "ind", "indonesian", "indonesia" -> "Indonesian"
                 "en", "eng", "english" -> "English"
@@ -248,8 +253,12 @@ object AbyssPlayer {
             doFinal(data)
         }
 
-    private fun decode64(text: String): ByteArray =
-        Base64.decode(text.replace('-', '+').replace('_', '/'), Base64.DEFAULT)
+    private fun decode64(text: String): ByteArray {
+        val normalized = text.replace('-', '+').replace('_', '/')
+            .filter { !it.isWhitespace() }
+        val padded = normalized + "=".repeat((4 - normalized.length % 4) % 4)
+        return Base64.decode(padded, Base64.DEFAULT)
+    }
 
     private fun encode64Twice(bytes: ByteArray): String {
         val once = Base64.encodeToString(bytes, Base64.NO_WRAP).trimEnd('=')
@@ -278,6 +287,11 @@ object AbyssPlayer {
  * if a ranged request is refused (400/403/416) fall back once to a plain
  * GET and skip to the offset. Client responses are always a consistent
  * 200/206 with Content-Length, Content-Range and Accept-Ranges.
+ * v4: unknown sizes are probed (HEAD, bytes=0-0, plain-GET headers) so
+ * suffix ranges resolve even when HEAD/ranged probes are refused; the
+ * upstream total overrides a disagreeing JSON size (open ranges extend
+ * or clamp, suffix ranges restart against the real total); a 416 at or
+ * past the real EOF no longer triggers a whole-file plain-GET fallback.
  */
 internal object AbyssProxy {
     class HeadEncrypted(
@@ -462,17 +476,24 @@ internal object AbyssProxy {
         return null
     }
 
-    /** Probe the file size upstream (HEAD, falling back to bytes=0-0). */
+    /**
+     * Probe the file size upstream: HEAD, then bytes=0-0, then a plain
+     * GET whose headers alone carry Content-Length (some CDN edges
+     * refuse HEAD and ranged requests but answer plain GET; without
+     * this, a suffix range against an unknown size ended in 416 even
+     * though the file itself was playable).
+     */
     private fun probeTotal(entry: HeadEncrypted): Long? {
-        for (headOnly in listOf(true, false)) {
+        // (Range header, HEAD?) attempts, cheapest first.
+        val attempts = listOf<Pair<String?, Boolean>>(
+            null to true,
+            "bytes=0-0" to false,
+            null to false,
+        )
+        for ((rangeHeader, headOnly) in attempts) {
             val total = runCatching {
                 app.baseClient.newCall(
-                    upstreamRequest(
-                        entry.url,
-                        entry.headers,
-                        if (headOnly) null else "bytes=0-0",
-                        headOnly,
-                    )
+                    upstreamRequest(entry.url, entry.headers, rangeHeader, headOnly)
                 ).execute().use { response ->
                     if (response.isSuccessful) totalOf(response) else null
                 }
@@ -492,6 +513,7 @@ internal object AbyssProxy {
         entry: HeadEncrypted,
         start: Long,
         end: Long,
+        fullFallbackOn416: Boolean = true,
     ): FetchResult {
         val ranged = runCatching {
             app.baseClient.newCall(
@@ -524,6 +546,15 @@ internal object AbyssProxy {
             ranged.code == 400 || ranged.code == 403 || ranged.code == 416 -> {
                 val total = totalOf(ranged)
                 ranged.close()
+                // A 416 at/past the real EOF is final, not a refused
+                // range: falling back to a plain GET would download the
+                // whole file just to skip past its end. Same once bytes
+                // are already flowing to the player (EOF discovery).
+                if (ranged.code == 416 &&
+                    ((total != null && start >= total) || !fullFallbackOn416)
+                ) {
+                    return FetchResult(null, 416, total)
+                }
                 return fetchFull(entry, start, total)
             }
             else -> {
@@ -577,13 +608,15 @@ internal object AbyssProxy {
         method: String,
         range: ByteRange?,
         out: OutputStream,
+        knownTotal: Long? = null,
     ) {
-        var total = entry.size.takeIf { it > 0 }
-        // Suffix ranges and HEAD need the size before anything else.
-        if (total == null && (range?.start == null && range != null ||
-                method.equals("HEAD", true))
-        ) {
-            total = probeTotal(entry)
+        var total = knownTotal ?: entry.size.takeIf { it > 0 }
+        // Unknown size: probe before answering, so suffix ranges resolve
+        // and Content-Length/Content-Range carry the real total instead
+        // of an open-ended guess. HEAD always verifies, since the size
+        // in the source JSON can disagree with the actual file.
+        if (total == null || method.equals("HEAD", true)) {
+            total = probeTotal(entry) ?: total
         }
         val resolved = resolve(range, total)
         if (resolved == null) {
@@ -620,9 +653,22 @@ internal object AbyssProxy {
         var zeroProgress = 0
         while (position <= end) {
             val windowEnd = minOf(end, position + WINDOW - 1)
-            val fetch = fetchWindow(entry, position, windowEnd)
+            val fetch = fetchWindow(
+                entry, position, windowEnd,
+                fullFallbackOn416 = !headersSent,
+            )
             val window = fetch.window
             if (window == null) {
+                // Suffix range resolved against a too-large JSON size
+                // lands past the real EOF; the 416 carries the real
+                // total, so restart the suffix against it.
+                if (!headersSent && fetch.errorCode == 416 &&
+                    fetch.total != null && fetch.total != total &&
+                    range != null && range.start == null
+                ) {
+                    serveHeadEncrypted(entry, method, range, out, fetch.total)
+                    return
+                }
                 if (!headersSent) {
                     if (fetch.errorCode == 416 && fetch.total != null) {
                         respond(
@@ -635,8 +681,27 @@ internal object AbyssProxy {
                 }
                 return
             }
-            if (total == null) total = window.total ?: fetch.total
-            if (total != null && end > total - 1) end = total - 1
+            // Trust the upstream total over the source JSON size: a
+            // larger JSON size would promise bytes that never arrive, a
+            // smaller one would truncate the file. A suffix range was
+            // resolved against the JSON size, so restart it against the
+            // real total before any header goes out.
+            val upstreamTotal = window.total ?: fetch.total
+            if (upstreamTotal != null && upstreamTotal != total) {
+                if (range != null && range.start == null && !headersSent) {
+                    window.response.close()
+                    serveHeadEncrypted(entry, method, range, out, upstreamTotal)
+                    return
+                }
+                total = upstreamTotal
+                end = if (range == null ||
+                    (range.start != null && range.end == null)
+                ) {
+                    upstreamTotal - 1
+                } else {
+                    minOf(end, upstreamTotal - 1)
+                }
+            }
             if (position > end) {
                 window.response.close()
                 break
