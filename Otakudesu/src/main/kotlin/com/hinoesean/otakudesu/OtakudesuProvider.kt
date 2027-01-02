@@ -25,7 +25,6 @@ import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import java.net.URLEncoder
-import kotlinx.coroutines.runBlocking
 
 /**
  * Otakudesu - anime sub Indo, classic WordPress theme.
@@ -340,10 +339,10 @@ class OtakudesuProvider : MainAPI() {
             )
             return true
         }
-        var emitted = false
-        loadExtractor(url, referer, subtitleCallback) { link ->
-            emitted = true
-            runBlocking { callback(
+        val collected = mutableListOf<ExtractorLink>()
+        loadExtractor(url, referer, subtitleCallback) { link -> collected.add(link) }
+        for (link in collected) {
+            callback(
                 newExtractorLink(link.source, link.name, link.url, link.type) {
                     this.referer = link.referer
                     this.quality = if (quality != Qualities.Unknown.value) {
@@ -354,8 +353,9 @@ class OtakudesuProvider : MainAPI() {
                     this.headers = link.headers
                     this.extractorData = link.extractorData
                 }
-            ) }
+            )
         }
+        val emitted = collected.isNotEmpty()
         return emitted
     }
 }
