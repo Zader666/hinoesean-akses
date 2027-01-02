@@ -89,50 +89,6 @@
         "name": "MovieBox"
     },
     {
-        "iconUrl": "https://otakudesu.host/favicon.ico",
-        "fileHash": "sha256-3324164a1acf5dc2a8007a4c2b6395e482f6dbb35e79b93dc83868cf691d079b",
-        "apiVersion": 1,
-        "repositoryUrl": "https://github.com/Zader666/hinoesean-akses",
-        "fileSize": 49042,
-        "status": 1,
-        "language": "id",
-        "authors": [
-            "HinoeSean"
-        ],
-        "tvTypes": [
-            "Anime",
-            "AnimeMovie",
-            "OVA"
-        ],
-        "version": 4,
-        "internalName": "Otakudesu",
-        "description": "Otakudesu - Anime Sub Indo",
-        "url": "https://raw.githubusercontent.com/Zader666/hinoesean-akses/builds/Otakudesu.cs3",
-        "name": "Otakudesu"
-    },
-    {
-        "iconUrl": "https://rebahin21.media/favicon.ico",
-        "fileHash": "sha256-3587a40f175aed672f0c25ba0c080b825f2509413ac20b7ae898aa1172750183",
-        "apiVersion": 1,
-        "repositoryUrl": "https://github.com/Zader666/hinoesean-akses",
-        "fileSize": 78972,
-        "status": 1,
-        "language": "id",
-        "authors": [
-            "HinoeSean"
-        ],
-        "tvTypes": [
-            "Movie",
-            "TvSeries",
-            "AsianDrama"
-        ],
-        "version": 4,
-        "internalName": "Rebahin",
-        "description": "Rebahin - Film & Series Sub Indo",
-        "url": "https://raw.githubusercontent.com/Zader666/hinoesean-akses/builds/Rebahin.cs3",
-        "name": "Rebahin"
-    },
-    {
         "iconUrl": "https://samehadaku.casa/favicon.ico",
         "fileHash": "sha256-2a69e73ecffa388a6f791edfe47bff4ef67dd7c6cf17cce295af1ccb32e91d14",
         "apiVersion": 1,
