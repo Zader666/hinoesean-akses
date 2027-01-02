@@ -27,27 +27,36 @@ import com.lagradost.cloudstream3.utils.AppUtils.tryParseJson
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.getQualityFromName
 import com.lagradost.cloudstream3.utils.newExtractorLink
+import android.os.Build
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
-import java.io.BufferedReader
-import java.io.InputStreamReader
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.net.InetSocketAddress
 import java.net.URI
 import java.net.URLEncoder
 import java.security.MessageDigest
+import java.nio.charset.StandardCharsets
+import java.util.Locale
 import java.util.UUID
+import java.util.zip.GZIPInputStream
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
+import javax.net.ssl.HttpsURLConnection
+import javax.net.ssl.SNIHostName
+import javax.net.ssl.SSLHandshakeException
+import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
 
 /**
  * MovieBox provider written from scratch for the HinoeSean Akses repository.
  *
  * Catalog (home/search/detail) uses the MovieBox web (H5) API.
- * Playback tries, in order:
- *  1. the signed mobile subject-api (api3.aoneroom.com),
- *  2. web mirrors over a raw TLS socket (they expect header values OkHttp
- *     refuses to send),
- *  3. the plain web play endpoint.
+ * Playback: the web /subject/play endpoint first, over a raw TLS socket —
+ * it requires three header values ending in NBSP (U+00A0, UTF-8 C2 A0);
+ * without them (or with only two) it answers a 23-second placeholder clip.
+ * OkHttp rejects/strips those bytes, hence the hand-written request.
+ * Signed mobile / legacy routes remain as fallbacks only.
  * Adult/erotic titles and everything listed in MovieBox's Midnight tab are
  * hidden everywhere: home, search, recommendations and the detail page.
  */
@@ -73,6 +82,8 @@ class MovieBoxProvider : MainAPI() {
 
     private val webUa =
         "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+    private val desktopUa =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     private val playUa =
         "com.community.oneroom/50020133 (Linux; U; Android 14; en_IN; Pixel 8; Build/UD1A.230803.041; Cronet/145.0.7582.0)"
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
@@ -382,27 +393,41 @@ class MovieBoxProvider : MainAPI() {
         val payload = tryParseJson<PlayPayload>(data) ?: return false
         emittedUrls.clear()
         var found = false
+        var captionStreamId: String? = null
+        var captionFormat = "MP4"
 
-        // 0) Legacy h5-api route (proven 2026-12-10): per-dub subjectIds,
-        //    streamSignType=0, X-Vip-Restrict, region headers, no auth.
-        val legacy = try {
-            fetchLegacyPlay(payload)
+        // 1) Web /subject/play over raw TLS with the three NBSP headers.
+        //    Proven route: full-quality streams for movies and series.
+        val raw = try {
+            fetchRawPlay(payload)
         } catch (_: Exception) {
             null
         }
-        if (legacy != null) found = emitStreams(legacy, "MovieBox", callback) || found
-
-        // 1) Web mirrors over raw TLS (header values OkHttp cannot send),
-        //    resolving the subject's detailPath on the mirror first.
-        val mirror = try {
-            fetchMirrorPlay(payload)
-        } catch (_: Exception) {
-            null
+        if (raw != null) {
+            found = emitStreams(raw, "MovieBox", callback, payload) || found
+            val first = raw.streams.orEmpty().firstOrNull { isRealStream(it) }
+                ?: raw.dash.orEmpty().firstOrNull { isRealStream(it) }
+                ?: raw.hls.orEmpty().firstOrNull { isRealStream(it) }
+            captionStreamId = first?.id
+            captionFormat = when {
+                raw.streams.orEmpty().any { isRealStream(it) } -> "MP4"
+                raw.dash.orEmpty().any { isRealStream(it) } -> "DASH"
+                else -> "HLS"
+            }
         }
-        if (mirror != null) found = emitStreams(mirror, "MovieBox", callback) || found
 
-        // 2) Signed mobile subject-api (also collected, deduped by URL).
-        run {
+        if (!found) {
+            // 2) Legacy h5-api route (per-dub subjectIds, streamSignType=0).
+            val legacy = try {
+                fetchLegacyPlay(payload)
+            } catch (_: Exception) {
+                null
+            }
+            if (legacy != null) found = emitStreams(legacy, "MovieBox", callback) || found
+        }
+
+        if (!found) {
+            // 3) Signed mobile subject-api.
             val mobile = try {
                 fetchMobilePlay(payload)
             } catch (_: Exception) {
@@ -411,28 +436,24 @@ class MovieBoxProvider : MainAPI() {
             if (mobile != null) found = emitStreams(mobile, "MovieBox", callback) || found
         }
 
-        // 3) Download-style resource files from the mobile API.
-        run {
-            val resourceFound = try {
+        if (!found) {
+            // 4) Download-style resource files + detector links (mobile API).
+            found = try {
                 emitResourceFiles(payload, callback)
             } catch (_: Exception) {
                 false
+            } || found
+            if (!found) {
+                found = try {
+                    emitDetectorStreams(payload, callback)
+                } catch (_: Exception) {
+                    false
+                } || found
             }
-            found = resourceFound || found
         }
 
-        // 3b) Detector/resource-position endpoints (movie failover).
-        run {
-            val detectorFound = try {
-                emitDetectorStreams(payload, callback)
-            } catch (_: Exception) {
-                false
-            }
-            found = detectorFound || found
-        }
-
-        // 4) Plain web play endpoint.
         if (!found) {
+            // 5) Plain web play endpoint.
             val web = try {
                 fetchWebPlay(payload)
             } catch (_: Exception) {
@@ -441,21 +462,30 @@ class MovieBoxProvider : MainAPI() {
             if (web != null) found = emitStreams(web, "MovieBox", callback) || found
         }
 
-        // Subtitles from the web API (includes Indonesian when available).
-        try {
-            ensureWebToken()
-            val capUrl = "$h5Base/subject/caption?subjectId=${payload.subjectId}" +
-                "&detailPath=${URLEncoder.encode(payload.detailPath, "UTF-8")}" +
-                "&se=${payload.se}&ep=${payload.ep}"
-            val captions = tryParseJson<Envelope<CaptionData>>(
-                app.get(capUrl, headers = webHeaders()).text
-            )?.data?.captions.orEmpty()
-            captions.forEach { caption ->
-                val subUrl = caption.url?.takeIf { it.isNotBlank() } ?: return@forEach
-                val label = caption.lanName ?: caption.lan ?: "Subtitle"
-                subtitleCallback(SubtitleFile(label, subUrl))
+        // Subtitles (includes Indonesian when available). The caption
+        // endpoint needs the stream id + format; the se/ep variant 400s.
+        if (!captionStreamId.isNullOrBlank()) {
+            try {
+                ensureWebToken()
+                val capUrl = "https://moviebox26.com/wefeed-h5api-bff/subject/caption" +
+                    "?format=$captionFormat&id=${URLEncoder.encode(captionStreamId!!, "UTF-8")}" +
+                    "&subjectId=${payload.subjectId}" +
+                    "&detail_path=${URLEncoder.encode(payload.detailPath, "UTF-8")}"
+                val headers = webHeaders().toMutableMap().apply {
+                    put("User-Agent", desktopUa)
+                    put("Origin", "https://moviebox26.com")
+                    put("Referer", "https://moviebox26.com/play/${payload.detailPath}")
+                }
+                val captions = tryParseJson<Envelope<CaptionData>>(
+                    app.get(capUrl, headers = headers).text
+                )?.data?.captions.orEmpty()
+                captions.forEach { caption ->
+                    val subUrl = caption.url?.takeIf { it.isNotBlank() } ?: return@forEach
+                    val label = caption.lanName ?: caption.lan ?: "Subtitle"
+                    subtitleCallback(SubtitleFile(label, subUrl))
+                }
+            } catch (_: Exception) {
             }
-        } catch (_: Exception) {
         }
 
         return found
@@ -466,12 +496,14 @@ class MovieBoxProvider : MainAPI() {
     private fun isRealStream(stream: StreamItem): Boolean {
         if (stream.url.isNullOrBlank() || stream.vipLocked == true) return false
         val duration = stream.duration ?: 0
-        val blankRes = stream.resolutions.isNullOrBlank()
-        // The API answers region-blocked requests with a short placeholder clip.
-        if (blankRes && duration in 1..120) return false
+        val sizeBytes = stream.size?.replace(",", "")?.toLongOrNull() ?: Long.MAX_VALUE
+        // Without the NBSP headers the API answers a 23s placeholder clip:
+        // no resolution, tiny duration and size, hosted on macdn /other/.
+        if (stream.resolutions.isNullOrBlank() && duration in 1..30 &&
+            sizeBytes <= 1_000_000L
+        ) return false
         if (stream.url.contains("/preview/", ignoreCase = true)) return false
         if (stream.url.contains("macdn.aoneroom.com/other/", ignoreCase = true)) return false
-        if (duration in 1..900) return false
         return true
     }
 
@@ -485,23 +517,39 @@ class MovieBoxProvider : MainAPI() {
         data: PlayData,
         source: String,
         callback: (com.lagradost.cloudstream3.utils.ExtractorLink) -> Unit,
+        payload: PlayPayload? = null,
     ): Boolean {
         var emitted = false
+        val playReferer = payload?.let { "https://moviebox26.com/play/${it.detailPath}" }
+            ?: "$mainUrl/"
         fun headersFor(stream: StreamItem): Map<String, String> {
             val headers = mutableMapOf(
-                "User-Agent" to playUa,
-                "Referer" to "$mainUrl/",
+                "User-Agent" to desktopUa,
+                "Referer" to playReferer,
+                "Origin" to "https://moviebox26.com",
             )
             val cookie = stream.signCookie?.takeIf { it.isNotBlank() }
             if (cookie != null) {
-                headers[stream.signHeaderKey?.takeIf { it.isNotBlank() } ?: "Cookie"] = cookie
+                headers["Cookie"] = cookie
+                stream.signHeaderKey?.takeIf { it.isNotBlank() }?.let { headers[it] = cookie }
             }
             return headers
+        }
+        fun resLabel(stream: StreamItem): String {
+            val res = stream.resolutions?.trim().orEmpty()
+            val base = when {
+                res.isEmpty() -> "Auto"
+                res.all { it.isDigit() } -> "${res}p"
+                else -> res
+            }
+            val codec = stream.codecName?.takeIf { it.isNotBlank() }
+                ?.uppercase()?.let { " [$it]" } ?: ""
+            return base + codec
         }
         data.streams.orEmpty().filter { isRealStream(it) && emittedUrls.add(it.url!!) }
             .sortedBy { if (it.codecName?.contains("hevc", true) == true) 1 else 0 }
             .forEach { stream ->
-            val label = stream.resolutions?.takeIf { it.isNotBlank() } ?: "Auto"
+            val label = resLabel(stream)
             val streamUrl = stream.url!!
             val linkType = when {
                 stream.format.equals("DASH", true) ||
@@ -517,7 +565,7 @@ class MovieBoxProvider : MainAPI() {
                     url = streamUrl,
                     type = linkType,
                 ) {
-                    referer = "$mainUrl/"
+                    referer = playReferer
                     quality = getQualityFromName(label)
                     this.headers = headersFor(stream)
                 }
@@ -560,7 +608,7 @@ class MovieBoxProvider : MainAPI() {
             callback(
                 newExtractorLink(
                     source = source,
-                    name = "$source HLS",
+                    name = "$source HLS ${resLabel(stream)}",
                     url = stream.url!!,
                     type = ExtractorLinkType.M3U8,
                 ) {
@@ -574,7 +622,7 @@ class MovieBoxProvider : MainAPI() {
             callback(
                 newExtractorLink(
                     source = source,
-                    name = "$source DASH",
+                    name = "$source DASH ${resLabel(stream)}",
                     url = stream.url!!,
                     type = ExtractorLinkType.DASH,
                 ) {
@@ -1009,154 +1057,196 @@ class MovieBoxProvider : MainAPI() {
         return null
     }
 
-    // ------------------------------------------------- web mirrors (raw TLS)
+    // ------------------------------------------- web play (raw TLS, NBSP)
 
-    private val mirrorSites = listOf(
+    private val playSites = listOf(
+        "https://moviebox26.com",
         "https://mzfi.me",
         "https://netnaija.film",
         "https://movieboxhd.net",
         "https://123moviesfree.club",
-        "https://h5-api.aoneroom.com",
     )
 
-    @Volatile private var playerSite: String? = null
-
-    private fun mirrorSitesResolved(): List<String> {
-        if (playerSite == null) {
-            try {
-                val body = rawHttpsGet(
-                    "https://h5-api.aoneroom.com",
-                    "/wefeed-h5api-bff/media-player/get-domain?host=moviebox.ph",
-                    "https://h5-api.aoneroom.com/",
-                )
-                val domain = body?.let { tryParseJson<Envelope<String>>(it)?.data }
-                    ?.trimEnd('/')
-                if (!domain.isNullOrBlank() && domain.startsWith("https://")) {
-                    playerSite = domain
-                }
-            } catch (_: Exception) {
-            }
-        }
-        return (listOfNotNull(playerSite) + mirrorSites).distinct()
+    private fun playRawHeaders(site: String, payload: PlayPayload): Map<String, String> {
+        val nbsp = "\u00A0"
+        val headers = mutableMapOf(
+            "Accept" to "application/json",
+            "Origin" to site,
+            "Referer" to "$site/play/${payload.detailPath}",
+            "User-Agent" to desktopUa,
+            "X-Request-Lang" to "en",
+            "X-Client-Info" to "{\"timezone\":\"Asia/Jakarta\"}",
+            // All three are required; missing any one (e.g. x-fetch-thief1)
+            // makes the server answer the 23-second placeholder clip.
+            "x-fetc-url" to "h5sec$nbsp",
+            "x-fetch-thief" to "everyday$nbsp",
+            "x-fetch-thief1" to "everyday1$nbsp",
+        )
+        webToken?.takeIf { it.isNotBlank() }?.let { headers["Authorization"] = "Bearer $it" }
+        return headers
     }
 
-    private fun fetchMirrorPlay(payload: PlayPayload): PlayData? {
+    private suspend fun fetchRawPlay(payload: PlayPayload): PlayData? {
+        ensureWebToken()
         for (variant in payload.variants()) {
-            val data = fetchMirrorPlayVariant(variant)
+            val data = fetchRawPlayVariant(variant)
             if (data != null) return data
         }
         return null
     }
 
-    private fun fetchMirrorPlayVariant(payload: PlayPayload): PlayData? {
-        for (site in mirrorSitesResolved()) {
+    private suspend fun fetchRawPlayVariant(payload: PlayPayload): PlayData? {
+        for (site in playSites) {
             try {
-                // The subject may live under a different detailPath on this mirror.
-                var detailPath = payload.detailPath
-                val detailBody = rawHttpsGet(
-                    site,
-                    "/wefeed-h5api-bff/detail?subjectId=${payload.subjectId}",
-                    "$site/",
-                )
-                val resolved = detailBody
-                    ?.let { tryParseJson<Envelope<DetailData>>(it)?.data?.subject?.detailPath }
-                if (!resolved.isNullOrBlank()) detailPath = resolved
-
-                val path = "/wefeed-h5api-bff/subject/play?subjectId=${payload.subjectId}" +
-                    "&se=${payload.se}&ep=${payload.ep}" +
-                    "&detailPath=${URLEncoder.encode(detailPath, "UTF-8")}" +
-                    "&streamSignType=1&supportCodecs%5Bhevc%5D=1&supportCodecs%5Bh264%5D=1"
-                val referer = "$site/spa/videoPlayPage/movies/$detailPath" +
-                    "?id=${payload.subjectId}&type=/movie/detail" +
-                    "&detailSe=${payload.se}&detailEp=${payload.ep}&lang=en"
-                val body = rawHttpsGet(site, path, referer) ?: continue
-                val data = tryParseJson<Envelope<PlayData>>(body)?.data
-                if (hasRealStreams(data)) return data
+                val url = "$site/wefeed-h5api-bff/subject/play" +
+                    "?subjectId=${URLEncoder.encode(payload.subjectId, "UTF-8")}" +
+                    "&se=${payload.se}&ep=${payload.ep}&seep=all" +
+                    "&detailPath=${URLEncoder.encode(payload.detailPath, "UTF-8")}" +
+                    "&streamSignType=1" +
+                    "&supportCodecs%5Bh264%5D=1&supportCodecs%5Bhevc%5D=2"
+                var resp = httpsGetRawUtf8Headers(url, playRawHeaders(site, payload))
+                if (resp.code == 400 || resp.code == 401 ||
+                    resp.body.contains("invalid token", ignoreCase = true)
+                ) {
+                    ensureWebToken(force = true)
+                    resp = httpsGetRawUtf8Headers(url, playRawHeaders(site, payload))
+                }
+                val data = tryParseJson<Envelope<PlayData>>(resp.body)?.data
+                if (data?.vipLocked != true && hasRealStreams(data)) return data
             } catch (_: Exception) {
             }
         }
         return null
     }
 
+    private data class RawHttpResponse(
+        val code: Int,
+        val headers: Map<String, List<String>>,
+        val body: String,
+    )
+
     /**
-     * Minimal HTTP/1.1 GET over a raw TLS socket. The mirror API expects
-     * header values ending in a non-breaking space, which OkHttp rejects,
-     * so the request line and headers are written by hand as ISO-8859-1.
+     * HTTPS/1.1 GET over a verified TLS socket, preserving exact UTF-8
+     * header bytes. OkHttp rejects or trims the trailing NBSP (U+00A0,
+     * UTF-8 C2 A0) that /subject/play requires; writing ISO-8859-1 would
+     * send a single 0xA0 byte instead. Handles chunked, gzip, redirects.
      */
-    private fun rawHttpsGet(site: String, path: String, referer: String): String? {
-        val host = URI(site).host ?: return null
-        val nbsp = "\u00A0"
-        val request = buildString {
-            append("GET $path HTTP/1.1\r\n")
-            append("Host: $host\r\n")
-            append("User-Agent: $webUa\r\n")
-            append("Accept: application/json\r\n")
-            append("Referer: $referer\r\n")
-            append("x-fetc-url: h5sec$nbsp\r\n")
-            append("x-fetch-thief: everyday$nbsp\r\n")
-            append("X-Client-Info: {\"timezone\":\"Asia/Kolkata\",\"country\":\"IN\"}\r\n")
-            webToken?.let { append("Authorization: Bearer $it\r\n") }
-            append("Connection: close\r\n")
-            append("\r\n")
-        }
+    private fun httpsGetRawUtf8Headers(
+        urlStr: String,
+        headers: Map<String, String>,
+        redirectsLeft: Int = 3,
+    ): RawHttpResponse {
+        val uri = URI(urlStr)
+        val host = uri.host ?: return RawHttpResponse(0, emptyMap(), "")
+        val port = if (uri.port > 0) uri.port else 443
+        val path = (uri.rawPath?.takeIf { it.isNotEmpty() } ?: "/") +
+            (uri.rawQuery?.let { "?$it" } ?: "")
+
         val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
-        factory.createSocket(host, 443).use { socket ->
-            socket.soTimeout = 8_000
-            socket.getOutputStream().apply {
-                write(request.toByteArray(Charsets.ISO_8859_1))
+        val socket = factory.createSocket() as SSLSocket
+        socket.use { tls ->
+            tls.connect(InetSocketAddress(host, port), 15_000)
+            tls.soTimeout = 20_000
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                val params = tls.sslParameters
+                params.serverNames = listOf(SNIHostName(host))
+                tls.sslParameters = params
+            }
+            tls.startHandshake()
+            val verifier = HttpsURLConnection.getDefaultHostnameVerifier()
+            if (!verifier.verify(host, tls.session)) {
+                throw SSLHandshakeException("TLS hostname verification failed for $host")
+            }
+
+            val req = StringBuilder()
+            req.append("GET ").append(path).append(" HTTP/1.1\r\n")
+            req.append("Host: ").append(host).append("\r\n")
+            req.append("Connection: close\r\n")
+            req.append("Accept-Encoding: identity\r\n")
+            for ((k, v) in headers) {
+                req.append(k).append(": ").append(v).append("\r\n")
+            }
+            req.append("\r\n")
+            tls.outputStream.apply {
+                write(req.toString().toByteArray(StandardCharsets.UTF_8))
                 flush()
             }
-            val reader = BufferedReader(
-                InputStreamReader(socket.getInputStream(), Charsets.ISO_8859_1)
-            )
-            val statusLine = reader.readLine() ?: return null
-            if (!statusLine.contains(" 200")) return null
-            var chunked = false
-            var contentLength = -1
+
+            val raw = ByteArrayOutputStream()
+            val buffer = ByteArray(8192)
             while (true) {
-                val line = reader.readLine() ?: break
-                if (line.isEmpty()) break
-                val lower = line.lowercase()
-                if (lower.startsWith("transfer-encoding:") && lower.contains("chunked")) {
-                    chunked = true
-                }
-                if (lower.startsWith("content-length:")) {
-                    contentLength = line.substringAfter(":").trim().toIntOrNull() ?: -1
+                val read = tls.inputStream.read(buffer)
+                if (read == -1) break
+                raw.write(buffer, 0, read)
+            }
+            val all = raw.toByteArray()
+            val sep = findHeaderSeparator(all)
+            if (sep == -1) return RawHttpResponse(0, emptyMap(), "")
+
+            val headerLines = String(all, 0, sep, StandardCharsets.ISO_8859_1).split("\r\n")
+            val statusCode = headerLines.firstOrNull()?.split(" ")?.getOrNull(1)?.toIntOrNull() ?: 0
+            val respHeaders = mutableMapOf<String, MutableList<String>>()
+            for (i in 1 until headerLines.size) {
+                val line = headerLines[i]
+                val colon = line.indexOf(':')
+                if (colon > 0) {
+                    respHeaders.getOrPut(line.substring(0, colon).trim()) { mutableListOf() }
+                        .add(line.substring(colon + 1).trim())
                 }
             }
-            val body = StringBuilder()
-            if (chunked) {
-                while (true) {
-                    val sizeLine = reader.readLine() ?: break
-                    val size = sizeLine.trim().toIntOrNull(16) ?: break
-                    if (size == 0) break
-                    val buffer = CharArray(size)
-                    var read = 0
-                    while (read < size) {
-                        val n = reader.read(buffer, read, size - read)
-                        if (n < 0) break
-                        read += n
-                    }
-                    body.append(buffer, 0, read)
-                    reader.readLine() // trailing CRLF after each chunk
-                }
-            } else if (contentLength > 0) {
-                val buffer = CharArray(contentLength)
-                var read = 0
-                while (read < contentLength) {
-                    val n = reader.read(buffer, read, contentLength - read)
-                    if (n < 0) break
-                    read += n
-                }
-                body.append(buffer, 0, read)
-            } else {
-                var line = reader.readLine()
-                while (line != null) {
-                    body.append(line)
-                    line = reader.readLine()
+            fun respHeader(name: String): String? = respHeaders.entries
+                .firstOrNull { it.key.equals(name, ignoreCase = true) }
+                ?.value?.joinToString(",")?.lowercase(Locale.ROOT)
+
+            if (statusCode in listOf(301, 302, 303, 307, 308) && redirectsLeft > 0) {
+                val location = respHeaders.entries
+                    .firstOrNull { it.key.equals("Location", ignoreCase = true) }
+                    ?.value?.firstOrNull()
+                if (!location.isNullOrBlank()) {
+                    return httpsGetRawUtf8Headers(
+                        uri.resolve(location).toString(), headers, redirectsLeft - 1,
+                    )
                 }
             }
-            return body.toString().takeIf { it.isNotBlank() }
+
+            var bodyBytes = all.copyOfRange(sep + 4, all.size)
+            if (respHeader("Transfer-Encoding")?.contains("chunked") == true) {
+                bodyBytes = decodeChunked(bodyBytes)
+            }
+            if (respHeader("Content-Encoding")?.contains("gzip") == true) {
+                bodyBytes = GZIPInputStream(ByteArrayInputStream(bodyBytes)).use { it.readBytes() }
+            }
+            return RawHttpResponse(statusCode, respHeaders, String(bodyBytes, StandardCharsets.UTF_8))
         }
     }
+
+    private fun findHeaderSeparator(data: ByteArray): Int {
+        for (i in 0 until data.size - 3) {
+            if (data[i] == '\r'.code.toByte() && data[i + 1] == '\n'.code.toByte() &&
+                data[i + 2] == '\r'.code.toByte() && data[i + 3] == '\n'.code.toByte()
+            ) return i
+        }
+        return -1
+    }
+
+    private fun decodeChunked(data: ByteArray): ByteArray {
+        val out = ByteArrayOutputStream()
+        var i = 0
+        while (i < data.size) {
+            var lineEnd = i
+            while (lineEnd < data.size - 1 &&
+                !(data[lineEnd] == '\r'.code.toByte() && data[lineEnd + 1] == '\n'.code.toByte())
+            ) lineEnd++
+            if (lineEnd >= data.size - 1) break
+            val size = String(data, i, lineEnd - i, StandardCharsets.US_ASCII)
+                .substringBefore(";").trim().toIntOrNull(16) ?: break
+            if (size == 0) break
+            val start = lineEnd + 2
+            val end = (start + size).coerceAtMost(data.size)
+            out.write(data, start, end - start)
+            i = end + 2
+        }
+        return out.toByteArray()
+    }
+
 }
