@@ -1,4 +1,4 @@
-version = 1
+version = 2
 
 cloudstream {
     description = "Lendrive - Download Anime x265/HEVC Sub Indo"
