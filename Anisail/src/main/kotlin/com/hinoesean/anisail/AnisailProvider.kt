@@ -252,6 +252,25 @@ class AnisailProvider : MainAPI() {
         private val seen: MutableSet<String> =
             Collections.synchronizedSet(mutableSetOf<String>())
         private val lock = Any()
+        val fallbacks: MutableList<ExtractorLink> =
+            Collections.synchronizedList(mutableListOf<ExtractorLink>())
+
+        fun addFallback(link: ExtractorLink) {
+            synchronized(fallbacks) {
+                if (fallbacks.none { it.url == link.url } && fallbacks.size < 12) {
+                    fallbacks.add(link)
+                }
+            }
+        }
+
+        fun emitFallbacks(callback: (ExtractorLink) -> Unit): Int {
+            val list = synchronized(fallbacks) { fallbacks.toList() }
+            var count = 0
+            for (link in list.take(6)) {
+                if (tryEmit(link, callback)) count++
+            }
+            return count
+        }
 
         fun tryEmit(link: ExtractorLink, callback: (ExtractorLink) -> Unit): Boolean {
             synchronized(lock) {
@@ -327,7 +346,12 @@ class AnisailProvider : MainAPI() {
             link.referer,
             link.type == ExtractorLinkType.M3U8 || link.url.contains(".m3u8", true),
         )
-        return alive && state.tryEmit(link, callback)
+        return if (alive) {
+            state.tryEmit(link, callback)
+        } else {
+            state.addFallback(link)
+            false
+        }
     }
 
     override suspend fun loadLinks(
@@ -350,7 +374,7 @@ class AnisailProvider : MainAPI() {
 
             val mirrors = mutableListOf<Mirror>()
             val seenFrames = mutableSetOf<String>()
-            for (option in doc.select(".mobius > .mirror > option")) {
+            for (option in doc.select(".mobius > .mirror > option, .mirror option, option[data-em], [data-em]")) {
                 try {
                     val encoded = option.attr("data-em").trim()
                     if (encoded.isEmpty()) continue
@@ -358,10 +382,21 @@ class AnisailProvider : MainAPI() {
                     val quality = getQualityFromName(label)
                     val server = label.split(" ").firstOrNull()
                         ?.replaceFirstChar { it.uppercase() } ?: name
-                    val html = decodeBase64Loose(encoded)
+                    var html = decodeBase64Loose(encoded)
                         .replace("v1.animesail.xyz", mainUrl.substringAfter("://"))
+                    // Double-base64 or plain-URL payloads also occur.
+                    if (!html.contains("iframe") && !html.startsWith("http")) {
+                        html = try {
+                            decodeBase64Loose(html)
+                        } catch (e: Exception) {
+                            if (e is CancellationException) throw e
+                            html
+                        }
+                    }
                     val iframe = resolveUrl(
-                        Jsoup.parse(html).select("iframe").firstOrNull()?.attr("src").orEmpty()
+                        Jsoup.parse(html).select("iframe").firstOrNull()?.attr("src")
+                            ?.takeIf { it.isNotBlank() }
+                            ?: html.trim().takeIf { it.startsWith("http") }.orEmpty()
                     )
                     if (iframe.isBlank() || iframe.contains("statistic")) continue
                     if (isSafelink(iframe)) continue
@@ -371,16 +406,40 @@ class AnisailProvider : MainAPI() {
                     if (e is CancellationException) throw e
                 }
             }
-            if (mirrors.isEmpty()) {
-                for (element in doc.select("iframe[src], a[href]")) {
-                    val href = resolveUrl(
-                        element.attr(if (element.tagName() == "iframe") "src" else "href")
-                    )
-                    if (!href.startsWith("http") || href.startsWith(mainUrl)) continue
-                    if (isSafelink(href)) continue
-                    if (!seenFrames.add(href)) continue
-                    mirrors.add(Mirror(href, name, Qualities.Unknown.value))
+            for (element in doc.select(
+                "iframe[src], [data-embed], [data-src], [data-video], a[href]"
+            )) {
+                val raw = when {
+                    element.hasAttr("data-embed") -> element.attr("data-embed")
+                    element.tagName() == "iframe" -> element.attr("src")
+                    element.hasAttr("data-video") -> element.attr("data-video")
+                    element.hasAttr("data-src") &&
+                        element.tagName() != "img" -> element.attr("data-src")
+                    else -> element.attr("href")
                 }
+                var href = resolveUrl(
+                    Jsoup.parse(raw).select("iframe").firstOrNull()?.attr("src")
+                        ?.takeIf { it.isNotBlank() } ?: raw
+                )
+                if (!href.startsWith("http")) continue
+                val isDownload = element.tagName() == "a" &&
+                    (Regex("(360|480|720|1080)p").containsMatchIn(element.text()) ||
+                        listOf(
+                            "pixeldrain.com", "gofile.io", "acefile.co",
+                            "buzzheavier.com", "mirrored.to", "mediafire.com",
+                            "krakenfiles.com", "blogger.com",
+                        ).any { href.contains(it, true) } ||
+                        listOf(".mp4", ".mkv", ".m3u8").any {
+                            href.substringBefore("?").endsWith(it, true)
+                        })
+                if (element.tagName() == "a" && !isDownload) continue
+                if (href.startsWith(mainUrl) &&
+                    !href.contains("/utils/player/")
+                ) continue
+                if (isSafelink(href)) continue
+                if (!seenFrames.add(href)) continue
+                val quality = getQualityFromName(element.text())
+                mirrors.add(Mirror(href, name, quality))
             }
             if (mirrors.isEmpty()) return false
 
@@ -388,7 +447,8 @@ class AnisailProvider : MainAPI() {
             // GoFile usually answer in one request; unknown embeds last.
             fun priority(iframe: String): Int = when {
                 iframe.contains("/utils/player/") || iframe.contains("player-kodir") -> 0
-                iframe.contains("pixeldrain.com") || iframe.contains("gofile.io") -> 1
+                iframe.contains("blogger.com") || iframe.contains("pixeldrain.com") -> 0
+                iframe.contains("gofile.io") -> 1
                 iframe.endsWith(".mp4", true) || iframe.endsWith(".m3u8", true) -> 1
                 else -> 2
             }
@@ -398,12 +458,12 @@ class AnisailProvider : MainAPI() {
             // never hold loadLinks (and the player spinner) hostage. Late
             // emits are dropped via state.closed.
             val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-            val semaphore = Semaphore(8)
+            val semaphore = Semaphore(10)
             val jobs = ordered.map { mirror ->
                 scope.launch {
                     try {
                         semaphore.withPermit {
-                            withTimeoutOrNull(14_000) {
+                            withTimeoutOrNull(28_000) {
                                 emitEmbed(
                                     mirror.iframe, data, mirror.server, mirror.quality,
                                     state, safeSubtitles, callback,
@@ -415,14 +475,21 @@ class AnisailProvider : MainAPI() {
                     }
                 }
             }
-            val deadline = System.currentTimeMillis() + 30_000
+            val startedAt = System.currentTimeMillis()
+            val deadline = startedAt + 45_000
             while (jobs.any { it.isActive } && System.currentTimeMillis() < deadline) {
+                val now = System.currentTimeMillis()
                 val first = state.firstAt.get()
-                // First live link is out: short grace for near-simultaneous
-                // alternatives, then stop waiting on dead/slow hosts.
-                if (first > 0L && System.currentTimeMillis() - first > 5_000) break
+                if (first > 0L && now - first > 4_000) break
+                if (first == 0L && now - startedAt > 20_000 &&
+                    state.fallbacks.isNotEmpty()
+                ) {
+                    state.emitFallbacks(callback)
+                    break
+                }
                 delay(150)
             }
+            if (state.emitted.get() == 0) state.emitFallbacks(callback)
             state.closed.set(true)
             jobs.forEach { it.cancel() }
             return state.emitted.get() > 0
@@ -445,10 +512,33 @@ class AnisailProvider : MainAPI() {
         state: EmitState,
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit,
+        depth: Int = 0,
     ): Boolean {
+        if (depth > 2) return false
         val playerPath = "$mainUrl/utils/player/"
         return try {
             when {
+                iframe.contains("blogger.com/video.g") ->
+                    emitBlogger(iframe, pageUrl, server, quality, state, callback) ||
+                        loadExtractorSafe(iframe, pageUrl, server, quality, state, subtitleCallback, callback)
+
+                iframe.contains("acefile.co") -> {
+                    val id = Regex("acefile\\.co/(?:f|file|player)/(\\w+)")
+                        .find(iframe)?.groupValues?.get(1)
+                    val targets = listOfNotNull(
+                        id?.let { "https://acefile.co/player/$it" },
+                        iframe,
+                    ).distinct()
+                    var any = false
+                    for (target in targets) {
+                        any = loadExtractorSafe(
+                            target, pageUrl, server, quality, state, subtitleCallback, callback,
+                        ) || any
+                        if (any) break
+                    }
+                    any
+                }
+
                 iframe.contains("gofile.io/d/") ->
                     emitGoFile(iframe, state, callback) ||
                         loadExtractorSafe(iframe, pageUrl, server, quality, state, subtitleCallback, callback)
@@ -530,7 +620,8 @@ class AnisailProvider : MainAPI() {
                 }
 
                 iframe.contains("player-kodir") || iframe.contains(playerPath) ->
-                    extractInternalPlayer(iframe, pageUrl, server, quality, state, callback)
+                    extractInternalPlayer(iframe, pageUrl, server, quality, state, callback) ||
+                        loadExtractorSafe(iframe, pageUrl, server, quality, state, subtitleCallback, callback)
 
                 iframe.contains("aghanim.xyz/tools/redirect/") -> {
                     val id = iframe.substringAfter("id=").substringBefore("&")
@@ -544,13 +635,77 @@ class AnisailProvider : MainAPI() {
 
                 else -> loadExtractorSafe(
                     iframe, pageUrl, server, quality, state, subtitleCallback, callback,
-                )
+                ) || extractInternalPlayer(iframe, pageUrl, server, quality, state, callback)
             }
         } catch (e: Exception) {
             if (e is CancellationException) throw e
             false
         }
     }
+
+    /**
+     * Own Blogger extractor: video.g pages (www and draft hosts) embed
+     * googlevideo videoplayback URLs escaped as unicode equals/ampersand,
+     * itag 18=360p / 22=720p (verified from the VM 2027-01-02 on Bleach
+     * Kashin-tan and Wazamonogatari). Built-in extractor stays as backup.
+     */
+    private suspend fun emitBlogger(
+        iframe: String,
+        pageUrl: String,
+        server: String,
+        quality: Int,
+        state: EmitState,
+        callback: (ExtractorLink) -> Unit,
+    ): Boolean {
+        val text = try {
+            withTimeoutOrNull(10_000) {
+                app.get(iframe, headers = mapOf("User-Agent" to ua), referer = pageUrl, timeout = 10L).text
+            }
+                ?: return false
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            return false
+        }
+        val unescaped = text
+            .replace("\\u003d", "=").replace("\\u0026", "&")
+            .replace("\\/", "/").replace("&quot;", "\"").replace("&amp;", "&")
+        val urls = Regex(
+            "https" + "?://[^\\s\"'<>\\\\]*googlevideo\\.com/videoplayback[^\\s\"'<>\\\\]*"
+        ).findAll(unescaped).map { it.value.trimEnd('"', ',', ']') }
+            .filter { it.contains("itag=") }
+            .distinct()
+            .sortedByDescending {
+                when (Regex("itag=(\\d+)").find(it)?.groupValues?.get(1)) {
+                    "22", "37", "59" -> 720
+                    "18", "34", "43" -> 360
+                    else -> 0
+                }
+            }.toList()
+        var any = false
+        for (streamUrl in urls.take(4)) {
+            val itagQuality = when (Regex("itag=(\\d+)").find(streamUrl)?.groupValues?.get(1)) {
+                "22", "37", "59" -> Qualities.P720.value
+                "18", "34", "43" -> Qualities.P360.value
+                else -> quality
+            }
+            val emitted = emitValidated(
+                newExtractorLink(
+                    source = name,
+                    name = "$server Blogger",
+                    url = streamUrl,
+                    type = ExtractorLinkType.VIDEO,
+                ) {
+                    referer = iframe
+                    this.quality = itagQuality
+                    headers = mapOf("User-Agent" to ua)
+                },
+                state, callback,
+            )
+            any = emitted || any
+        }
+        return any
+    }
+
 
     /**
      * Internal /utils/player/ pages embed a JS template literal
@@ -579,9 +734,12 @@ class AnisailProvider : MainAPI() {
             if (e is CancellationException) throw e
             return false
         }
+        val unescaped = text
+            .replace("\\u003d", "=").replace("\\u0026", "&")
+            .replace("\\/", "/").replace("&quot;", "\"").replace("&amp;", "&")
         val candidates = linkedSetOf<String>()
-        val template = text.substringAfter("= `", "").substringBefore("`;", "")
-        for (html in listOf(template, text)) {
+        val template = unescaped.substringAfter("= `", "").substringBefore("`;", "")
+        for (html in listOf(template, unescaped)) {
             if (html.isBlank()) continue
             val parsed = Jsoup.parse(html)
             parsed.select("source[src], video[src]").forEach { el ->
@@ -589,24 +747,27 @@ class AnisailProvider : MainAPI() {
             }
         }
         Regex("""(?:file|src|url)\s*[:=]\s*["']([^"']+)["']""")
-            .findAll(text).forEach { candidates.add(it.groupValues[1]) }
+            .findAll(unescaped).forEach { candidates.add(it.groupValues[1]) }
         Regex("""https?://[^\s"'<>\\]+\.(?:mp4|mkv|m3u8)(?:\?[^\s"'<>\\]*)?""")
-            .findAll(text.replace("\\/", "/"))
+            .findAll(unescaped)
             .forEach { candidates.add(it.value) }
+        Regex("https" + "?://[^\\s\"'<>\\\\]*googlevideo\\.com/videoplayback[^\\s\"'<>\\\\]*")
+            .findAll(unescaped).forEach { candidates.add(it.value.trimEnd('"', ',', ']')) }
 
         val streams = candidates
             .map { resolveUrl(it.replace("\\/", "/").trim()) }
             .filter { it.startsWith("http") }
             .filter {
                 it.contains(".m3u8", true) || it.contains(".mp4", true) ||
-                    it.contains(".mkv", true)
+                    it.contains(".mkv", true) ||
+                    it.contains("googlevideo.com/videoplayback")
             }
             .distinct()
             .sortedByDescending { it.contains(".m3u8", true) }
         if (streams.isEmpty()) return false
 
         var any = false
-        for (streamUrl in streams.take(4)) {
+        for (streamUrl in streams.take(6)) {
             val emitted = emitValidated(
                 newExtractorLink(
                     source = name,
@@ -646,7 +807,7 @@ class AnisailProvider : MainAPI() {
     ): Boolean {
         val collected = Collections.synchronizedList(mutableListOf<ExtractorLink>())
         try {
-            withTimeoutOrNull(9_000) {
+            withTimeoutOrNull(12_000) {
                 loadExtractor(url, referer, subtitleCallback) { link ->
                     collected.add(link)
                 }
@@ -656,7 +817,7 @@ class AnisailProvider : MainAPI() {
         }
         val links = synchronized(collected) { collected.toList() }
             .distinctBy { it.url }
-            .take(8)
+            .take(12)
         if (links.isEmpty()) return false
         val results = coroutineScope {
             links.map { link ->
@@ -715,7 +876,7 @@ class AnisailProvider : MainAPI() {
                     "Authorization" to "Bearer $token",
                     "X-Website-Token" to websiteToken,
                 ),
-                timeout = 10L,
+                timeout = 15L,
             ).text
             val children = JSONObject(text).optJSONObject("data")
                 ?.optJSONObject("children") ?: return false
