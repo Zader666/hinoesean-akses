@@ -1,4 +1,4 @@
-version = 2
+version = 3
 
 cloudstream {
     description = "Oploverz - Anime, Donghua, dan Live Action Sub Indo"
