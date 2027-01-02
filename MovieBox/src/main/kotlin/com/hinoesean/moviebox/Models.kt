@@ -149,3 +149,26 @@ data class ResourceFile(
 data class ResourceData(
     @JsonProperty("list") val list: List<ResourceFile>? = emptyList(),
 )
+
+data class DetectorEntry(
+    @JsonProperty("resourceId") val resourceId: String? = null,
+    @JsonProperty("id") val id: String? = null,
+    @JsonProperty("resourceLink") val resourceLink: String? = null,
+    @JsonProperty("url") val url: String? = null,
+    @JsonProperty("resolution") val resolution: String? = null,
+    @JsonProperty("size") val size: String? = null,
+    @JsonProperty("duration") val duration: Int? = null,
+    @JsonProperty("codecName") val codecName: String? = null,
+    @JsonProperty("se") val se: Int? = null,
+    @JsonProperty("ep") val ep: Int? = null,
+)
+
+data class ResourceDetector(
+    @JsonProperty("resolutionList") val resolutionList: List<DetectorEntry>? = emptyList(),
+)
+
+data class DetectorData(
+    @JsonProperty("resourceDetectors") val resourceDetectors: List<ResourceDetector>? = emptyList(),
+    @JsonProperty("dubs") val dubs: List<Dub>? = emptyList(),
+    @JsonProperty("subject") val subject: Subject? = null,
+)
