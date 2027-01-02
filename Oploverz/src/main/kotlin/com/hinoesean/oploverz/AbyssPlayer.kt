@@ -105,7 +105,10 @@ object AbyssPlayer {
                 val text = json.optString("label").ifBlank { json.optString("type") }
                 Source(text, qualityOf(text), json.optLong("size", -1L), json)
             }
-            .sortedByDescending { it.quality }
+            .sortedWith(
+                compareByDescending<Source> { it.quality }
+                    .thenByDescending { it.size }
+            )
 
         var found = false
         val seenLabels = mutableSetOf<String>()
