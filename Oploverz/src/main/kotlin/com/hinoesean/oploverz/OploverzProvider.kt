@@ -114,13 +114,36 @@ class OploverzProvider : MainAPI() {
         }
     }
 
+    /**
+     * Movie only when the API type says so (releaseType/releaseTypes)
+     * or the title itself says "Movie" — never from episode count:
+     * a TV series with one episode released so far is still a series.
+     */
+    private fun isMovie(series: JSONObject, title: String): Boolean {
+        if (series.optString("releaseType").equals("Movie", true)) return true
+        val types = series.optJSONArray("releaseTypes")
+        if (types != null) {
+            for (i in 0 until types.length()) {
+                val value = types.opt(i)
+                val name = when (value) {
+                    is JSONObject -> value.optString("name")
+                        .ifBlank { value.optString("type") }
+                        .ifBlank { value.optString("slug") }
+                    else -> value?.toString().orEmpty()
+                }
+                if (name.equals("Movie", true)) return true
+            }
+        }
+        return Regex("""(?i)\bmovie\b""").containsMatchIn(title)
+    }
+
     private fun cardOf(series: JSONObject): SearchResponse? {
         val slug = series.optString("slug").trim()
         val title = series.optString("title").trim()
         if (slug.isBlank() || title.length < 2) return null
         val url = "$mainUrl/series/$slug"
         val poster = posterOf(series)
-        val isMovie = series.optString("releaseType").equals("Movie", true)
+        val isMovie = isMovie(series, title)
         return if (isMovie) {
             newMovieSearchResponse(title, url, TvType.AnimeMovie) { posterUrl = poster }
         } else {
@@ -219,7 +242,7 @@ class OploverzProvider : MainAPI() {
         } ?: emptyList()
         val year = Regex("""^(\d{4})""").find(series.optString("releaseDate"))
             ?.groupValues?.get(1)?.toIntOrNull()
-        val isMovie = series.optString("releaseType").equals("Movie", true)
+        val isMovie = isMovie(series, title)
 
         // Episodes come newest-first, 10 per page; take every page
         // (capped) in parallel batches.
@@ -245,11 +268,11 @@ class OploverzProvider : MainAPI() {
             }
         }.distinct().sorted()
 
-        if (isMovie || episodeNumbers.size <= 1) {
+        if (isMovie) {
             val ep = episodeNumbers.firstOrNull() ?: 1
             return newMovieLoadResponse(
                 title, url,
-                if (isMovie) TvType.AnimeMovie else TvType.Anime,
+                TvType.AnimeMovie,
                 "$slug|$ep",
             ) {
                 posterUrl = poster
