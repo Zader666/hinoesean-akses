@@ -31,11 +31,15 @@ import java.net.URLEncoder
  * The site answers this VM with a Cloudflare challenge, so the markup
  * below follows the structure used by the active public provider for
  * this domain, rewritten here: listing /anime/?sort=..&status=..&type=..
- * with article.animeseries cards, search ?s=, detail h1.entry-title
- * with .episode-list-items a.episode-item episodes, episode page
- * .serverplayer[data-post][data-type][data-nume] resolved through
- * wp-admin/admin-ajax.php action=player_ajax with the nonce from the
- * ajax_video script config, plus .listlink download anchors.
+ * with article.animeseries / a.as-anime-card cards (search results use
+ * the anchor card, not article), detail h1.entry-title with
+ * .episode-list-items a.episode-item episodes (mishafilter ajax and
+ * generic -episode- anchors as fallbacks), episode page server tabs
+ * li.kotak_player_option / .serverplayer [data-post][data-type]
+ * [data-nume] resolved through wp-admin/admin-ajax.php
+ * action=player_ajax with the nonce from the kotakajax / ajax_video
+ * script config (inline or base64 data script), plus .listlink
+ * download anchors.
  * Captcha hosts are skipped, never bypassed.
  */
 class NontonAnimeIDProvider : MainAPI() {
@@ -58,7 +62,14 @@ class NontonAnimeIDProvider : MainAPI() {
     private val ua =
         "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
 
-    private val captchaHosts = listOf("cast", "byse", "mega" + ".nz", "megaup")
+    // Hosts that gate playback behind a captcha; skipped, never bypassed.
+    private val captchaHostRegex =
+        Regex("""(?i)(^|\.)cast\.|byse|megaup|mega\.nz""")
+
+    private fun isCaptchaHost(url: String): Boolean {
+        val host = url.substringAfter("://", url).substringBefore("/").substringBefore(":")
+        return captchaHostRegex.containsMatchIn(host)
+    }
 
     private suspend fun fetch(url: String): Document {
         val res = app.get(url, headers = mapOf("User-Agent" to ua, "Referer" to "$mainUrl/"))
@@ -85,11 +96,15 @@ class NontonAnimeIDProvider : MainAPI() {
 
     private fun Element.toCard(): SearchResponse? {
         val anchor = if (tagName() == "a") this
-            else select("a[href]").firstOrNull() ?: return null
+            else select("a[href*=/anime/]").firstOrNull()
+                ?: select("a[href]").firstOrNull() ?: return null
         val href = resolveUrl(anchor.attr("href"))
-        if (!href.startsWith("http")) return null
-        val title = select("h3.title span, .title span, .as-anime-title, h2, h3")
+        if (!href.startsWith("http") || !href.contains("/anime/")) return null
+        val title = select("h3.as-anime-title, .as-anime-title, h3.title span, .title span, h2, h3")
             .firstOrNull()?.text()?.trim()?.ifBlank { null }
+            ?: anchor.attr("data-title-default").trim().ifBlank { null }
+            ?: anchor.attr("data-title").trim().ifBlank { null }
+            ?: attr("data-title-default").trim().ifBlank { null }
             ?: select("img").firstOrNull()?.attr("alt")?.trim()?.ifBlank { null }
             ?: anchor.attr("title").trim()
         if (title.length < 2) return null
@@ -98,12 +113,25 @@ class NontonAnimeIDProvider : MainAPI() {
         }
     }
 
+    private fun cardsOf(doc: Document): List<SearchResponse> {
+        val cards = doc.select(
+            "article.animeseries, .animeseries, a.as-anime-card, .result > ul > li"
+        ).mapNotNull { it.toCard() }.distinctBy { it.url }
+        if (cards.isNotEmpty()) return cards
+        // Generic fallback: any series anchor carrying a poster/title.
+        return doc.select("a[href*=/anime/]")
+            .filter { a ->
+                a.select("img, .as-anime-title").isNotEmpty() ||
+                    a.hasAttr("data-title-default")
+            }
+            .mapNotNull { it.toCard() }.distinctBy { it.url }
+    }
+
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         val pageUrl = if (page == 1) request.data
             else request.data.replaceFirst("?", "page/$page/?")
         val doc = fetch(pageUrl)
-        val cards = doc.select("article.animeseries, .animeseries, a.as-anime-card")
-            .mapNotNull { it.toCard() }.distinctBy { it.url }
+        val cards = cardsOf(doc)
         return newHomePageResponse(
             if (cards.isEmpty()) emptyList()
             else listOf(HomePageList(request.name, cards)),
@@ -114,9 +142,19 @@ class NontonAnimeIDProvider : MainAPI() {
     override suspend fun search(query: String): List<SearchResponse> {
         val q = query.trim()
         if (q.isEmpty()) return emptyList()
-        val doc = fetch("$mainUrl/?s=${URLEncoder.encode(q, "UTF-8")}")
-        return doc.select("article.animeseries, .animeseries, .result > ul > li")
-            .mapNotNull { it.toCard() }.distinctBy { it.url }
+        val encoded = URLEncoder.encode(q, "UTF-8").replace("+", "%20")
+        // Plain ?s= is the site search; the post_type variants only run
+        // when it yields no cards (series post type filtering).
+        val urls = listOf(
+            "$mainUrl/?s=$encoded",
+            "$mainUrl/?s=$encoded&post_type=animeseries",
+            "$mainUrl/?s=$encoded&post_type=anime",
+        )
+        for (url in urls) {
+            val cards = runCatching { cardsOf(fetch(url)) }.getOrNull().orEmpty()
+            if (cards.isNotEmpty()) return cards
+        }
+        return emptyList()
     }
 
     override suspend fun quickSearch(query: String): List<SearchResponse> = search(query)
@@ -168,8 +206,11 @@ class NontonAnimeIDProvider : MainAPI() {
                     ?.groupValues?.get(1)?.toIntOrNull()
             newEpisode(href) {
                 episode = epNum
-                name = label.ifBlank { epNum?.let { "Episode $it" } }
+                name = epNum?.let { "Episode $it" } ?: label.ifBlank { null }
             }
+        }
+        if (episodes.isEmpty() && doc.select("button.buttfilter").isNotEmpty()) {
+            episodes = mishafilterEpisodes(doc)
         }
         if (episodes.isEmpty()) {
             episodes = doc.select(
@@ -185,6 +226,18 @@ class NontonAnimeIDProvider : MainAPI() {
                 newEpisode(href) {
                     episode = epNum
                     name = epNum?.let { "Episode $it" }
+                }
+            }
+        }
+        if (episodes.isEmpty()) {
+            episodes = doc.select("a[href*=-episode-]").mapNotNull { anchor ->
+                val href = resolveUrl(anchor.attr("href"))
+                if (!href.startsWith("http")) return@mapNotNull null
+                val epNum = Regex("(?i)-episode-0*(\\d+)").find(href)
+                    ?.groupValues?.get(1)?.toIntOrNull() ?: return@mapNotNull null
+                newEpisode(href) {
+                    episode = epNum
+                    name = "Episode $epNum"
                 }
             }
         }
@@ -206,6 +259,48 @@ class NontonAnimeIDProvider : MainAPI() {
         }
     }
 
+    /** Older theme loads the episode list through admin-ajax mishafilter. */
+    private suspend fun mishafilterEpisodes(doc: Document): List<com.lagradost.cloudstream3.Episode> {
+        val seriesId = doc.select("input[name=series_id]").firstOrNull()
+            ?.attr("value")?.takeIf { it.isNotBlank() } ?: return emptyList()
+        val count = doc.select(".latestepisode > a").firstOrNull()?.text()
+            ?.replace(Regex("\\D"), "")?.takeIf { it.isNotBlank() } ?: "1000"
+        val response = runCatching {
+            app.post(
+                "$mainUrl/wp-admin/admin-ajax.php",
+                data = mapOf(
+                    "misha_number_of_results" to count,
+                    "misha_order_by" to "date-DESC",
+                    "action" to "mishafilter",
+                    "series_id" to seriesId,
+                ),
+                headers = mapOf(
+                    "User-Agent" to ua,
+                    "Referer" to "$mainUrl/",
+                    "X-Requested-With" to "XMLHttpRequest",
+                ),
+            ).text
+        }.getOrNull() ?: return emptyList()
+        val content = Regex(""""content"\s*:\s*"((?:\\.|[^"\\])*)"""")
+            .find(response)?.groupValues?.get(1)
+            ?.replace("\\/", "/")?.replace("\\\"", "\"")
+            ?.replace("\\n", "\n")?.replace("\\t", " ")
+            ?: response
+        return Jsoup.parse(content).select("li a[href], a[href*=-episode-]")
+            .mapNotNull { anchor ->
+                val href = resolveUrl(anchor.attr("href"))
+                if (!href.startsWith("http")) return@mapNotNull null
+                val epNum = Regex("(?i)episode\\s*0*(\\d+)").find(anchor.text())
+                    ?.groupValues?.get(1)?.toIntOrNull()
+                    ?: Regex("(?i)-episode-0*(\\d+)").find(href)
+                        ?.groupValues?.get(1)?.toIntOrNull()
+                newEpisode(href) {
+                    episode = epNum
+                    name = epNum?.let { "Episode $it" }
+                }
+            }
+    }
+
     override suspend fun loadLinks(
         data: String,
         isCasting: Boolean,
@@ -217,50 +312,94 @@ class NontonAnimeIDProvider : MainAPI() {
         val seen = mutableSetOf<String>()
         val embeds = linkedSetOf<String>()
 
+        fun addEmbed(raw: String) {
+            val src = resolveUrl(raw.trim().replace("\\/", "/").replace("&amp;", "&"))
+            if (src.startsWith("http") && !src.startsWith(mainUrl) &&
+                !src.startsWith("about:")
+            ) embeds.add(src)
+        }
         fun collectIframes(scope: Document) {
             for (iframe in scope.select("iframe")) {
-                val src = resolveUrl(
-                    iframe.attr("data-src").ifEmpty { iframe.attr("src") }
-                )
-                if (src.startsWith("http") && !src.startsWith(mainUrl)) embeds.add(src)
+                addEmbed(iframe.attr("data-src").ifEmpty { iframe.attr("src") })
+            }
+        }
+        fun collectFromText(text: String) {
+            collectIframes(Jsoup.parse(text, data))
+            // player_ajax may answer JSON instead of iframe HTML.
+            for (match in Regex(
+                """(?i)"(?:embed_url|embed|url|src|file)"\s*:\s*"([^"]+)""""
+            ).findAll(text)) {
+                val value = match.groupValues[1]
+                if (value.contains("://") || value.startsWith("//")) addEmbed(value)
             }
         }
         collectIframes(doc)
 
-        // Server list resolved through admin-ajax player_ajax.
-        val configEncoded = doc.select("script#ajax_video-js-extra").firstOrNull()
-            ?.attr("src")?.substringAfter("base64,", "")?.ifBlank { null }
-        val config = configEncoded?.let { encoded ->
-            runCatching {
-                String(Base64.decode(encoded, Base64.DEFAULT), Charsets.UTF_8)
-            }.getOrNull()
-        }.orEmpty()
-        val ajaxUrl = Regex(""""url"\s*:\s*"([^"]+)"""").find(config)
-            ?.groupValues?.get(1)?.replace("\\/", "/")?.let { resolveUrl(it) }
-            ?: "$mainUrl/wp-admin/admin-ajax.php"
-        val nonce = Regex(""""nonce"\s*:\s*"([^"]+)"""").find(config)
-            ?.groupValues?.get(1)
+        // Ajax config (url + nonce) lives in a kotakajax / ajax_video
+        // script: inline, or base64 in a data:text/javascript src.
+        val scriptTexts = mutableListOf<String>()
+        for (script in doc.select("script")) {
+            val inline = script.data()
+            if (inline.contains("kotakajax") || inline.contains("ajax_video") ||
+                inline.contains("player_ajax")
+            ) scriptTexts.add(inline)
+            val src = script.attr("src")
+            val encoded = src.substringAfter("base64,", "")
+            if (encoded.isNotBlank() && encoded != src) {
+                runCatching {
+                    String(Base64.decode(encoded, Base64.DEFAULT), Charsets.UTF_8)
+                }.getOrNull()?.let { decoded ->
+                    if (decoded.contains("kotakajax") ||
+                        decoded.contains("ajax_video") || decoded.contains("nonce")
+                    ) scriptTexts.add(decoded)
+                }
+            }
+        }
+        scriptTexts.sortByDescending {
+            (if (it.contains("kotakajax")) 2 else 0) +
+                (if (it.contains("nonce")) 1 else 0)
+        }
+        var ajaxUrl = "$mainUrl/wp-admin/admin-ajax.php"
+        var nonce: String? = null
+        for (config in scriptTexts) {
+            if (nonce == null) {
+                nonce = Regex("""["']nonce["']\s*:\s*["']([^"']+)["']""")
+                    .find(config)?.groupValues?.get(1)
+            }
+            Regex("""["']url["']\s*:\s*["']([^"']*admin-ajax[^"']*)["']""")
+                .find(config)?.groupValues?.get(1)
+                ?.replace("\\/", "/")?.let { ajaxUrl = resolveUrl(it) }
+            if (nonce != null) break
+        }
 
-        if (!nonce.isNullOrBlank()) {
-            val servers = doc.select(
+        val servers = doc.select(
+            "li.kotak_player_option[data-post][data-type][data-nume], " +
                 ".serverplayer[data-post][data-type][data-nume], " +
-                    ".container1 > ul > li[data-post][data-type][data-nume]"
-            )
-            for (server in servers) {
-                val post = server.attr("data-post")
-                val nume = server.attr("data-nume")
-                val serverName = server.attr("data-type").lowercase()
-                if (post.isBlank() || nume.isBlank() || serverName.isBlank()) continue
+                ".container1 > ul > li[data-post][data-type][data-nume], " +
+                "[data-post][data-type][data-nume]"
+        ).distinctBy {
+            Triple(it.attr("data-post"), it.attr("data-type"), it.attr("data-nume"))
+        }
+        for (server in servers) {
+            val post = server.attr("data-post")
+            val nume = server.attr("data-nume")
+            val rawName = server.attr("data-type")
+            if (post.isBlank() || nume.isBlank() || rawName.isBlank()) continue
+            // Site expects the lowercased server name; retry as-is only
+            // when that yields no embed at all.
+            for (serverName in listOf(rawName.lowercase(), rawName).distinct()) {
+                val before = embeds.size
+                val form = mutableMapOf(
+                    "action" to "player_ajax",
+                    "serverName" to serverName,
+                    "nume" to nume,
+                    "post" to post,
+                )
+                nonce?.takeIf { it.isNotBlank() }?.let { form["nonce"] = it }
                 val response = runCatching {
                     app.post(
                         ajaxUrl,
-                        data = mapOf(
-                            "action" to "player_ajax",
-                            "nonce" to nonce,
-                            "serverName" to serverName,
-                            "nume" to nume,
-                            "post" to post,
-                        ),
+                        data = form,
                         headers = mapOf(
                             "User-Agent" to ua,
                             "Referer" to data,
@@ -269,7 +408,8 @@ class NontonAnimeIDProvider : MainAPI() {
                         ),
                     ).text
                 }.getOrNull() ?: continue
-                collectIframes(Jsoup.parse(response, data))
+                collectFromText(response)
+                if (embeds.size > before) break
             }
         }
 
@@ -278,25 +418,29 @@ class NontonAnimeIDProvider : MainAPI() {
             var target = embed
             if (embed.contains("/video-frame/") || embed.contains("/video-embed/")) {
                 val nested = runCatching { fetch(embed) }.getOrNull()
-                    ?.select("iframe")?.firstOrNull()
+                    ?.select("iframe")
+                    ?.firstOrNull {
+                        val src = it.attr("data-src").ifEmpty { it.attr("src") }
+                        src.startsWith("http") && !src.startsWith(mainUrl)
+                    }
                     ?.let { resolveUrl(it.attr("data-src").ifEmpty { it.attr("src") }) }
                 if (!nested.isNullOrBlank() && nested.startsWith("http")) target = nested
             }
-            found = emitLink(target, data, Qualities.Unknown.value, subtitleCallback, callback) || found
+            found = emitLink(target, "$mainUrl/", Qualities.Unknown.value, subtitleCallback, callback) || found
         }
 
         // Download anchors (often shortlinks that redirect to the host).
         for (anchor in doc.select(".listlink a[href]")) {
             val href = resolveUrl(anchor.attr("href"))
             if (!href.startsWith("http") || href.contains("javascript", true)) continue
-            if (captchaHosts.any { href.contains(it, true) }) continue
+            if (isCaptchaHost(href)) continue
             if (!seen.add(href)) continue
             val realUrl = runCatching {
                 app.get(href, headers = mapOf("User-Agent" to ua)).url
             }.getOrNull()
             val target = if (!realUrl.isNullOrBlank() && realUrl != href) realUrl else href
             if (target.startsWith(mainUrl)) continue
-            found = emitLink(target, data, Qualities.Unknown.value, subtitleCallback, callback) || found
+            found = emitLink(target, "$mainUrl/", Qualities.Unknown.value, subtitleCallback, callback) || found
         }
         return found
     }
@@ -308,7 +452,7 @@ class NontonAnimeIDProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit,
     ): Boolean {
-        if (captchaHosts.any { url.contains(it, true) }) return false
+        if (isCaptchaHost(url)) return false
         Regex("pixeldrain" + "\\.com/(?:u|api/file)/([A-Za-z0-9]+)").find(url)?.let { match ->
             callback(
                 newExtractorLink(
