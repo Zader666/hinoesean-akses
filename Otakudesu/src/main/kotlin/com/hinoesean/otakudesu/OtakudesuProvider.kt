@@ -11,6 +11,8 @@ import com.lagradost.cloudstream3.ShowStatus
 import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.TvType
 import com.lagradost.cloudstream3.app
+import com.lagradost.cloudstream3.extractors.Filesim
+import com.lagradost.cloudstream3.extractors.JWPlayer
 import com.lagradost.cloudstream3.mainPageOf
 import com.lagradost.cloudstream3.newTvSeriesLoadResponse
 import com.lagradost.cloudstream3.newAnimeSearchResponse
@@ -30,11 +32,15 @@ import java.net.URLEncoder
  * Otakudesu - anime sub Indo, classic WordPress theme.
  * Cards: div.venz > ul > li (h2.jdlflm title, div.thumbz poster).
  * Search: ?s=..&post_type=anime, ul.chivsrc > li.
- * Detail: div.infozingle rows, div.fotoanime poster, div.sinopc
- * synopsis, episodes in the last div.episodelist.
+ * Detail: div.infozingle rows ("<b>Judul</b>: X" inside a span, so
+ * span.ownText() starts with ": "), div.fotoanime poster, div.sinopc
+ * synopsis. Episodes are classified across every div.episodelist by
+ * href: /episode/ satuan wins, /batch/ only when no satuan exists,
+ * placeholder rows ("Episode Tidak Ditemukan / Segera hadir") drop.
  * Episode page: div.mirrorstream servers resolved through
- * wp-admin/admin-ajax.php (nonce + embed actions from page script),
- * plus div.download host links. Captcha hosts are skipped.
+ * wp-admin/admin-ajax.php (nonce + embed actions from the
+ * __x__nonce script), plus div.download host links (shortlinks are
+ * followed before the captcha-host check). Captcha hosts skipped.
  */
 class OtakudesuProvider : MainAPI() {
     override var mainUrl = "https://otakudesu" + ".host"
@@ -53,7 +59,17 @@ class OtakudesuProvider : MainAPI() {
     private val ua =
         "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
 
-    private val captchaHosts = listOf("cast", "byse", "mega" + ".nz", "megaup", "otakufiles")
+    // Hosts that gate playback behind a captcha; skipped, never bypassed.
+    private val captchaHostRegex =
+        Regex("""(?i)(^|\.)cast\.|byse|megaup|mega\.nz""")
+
+    private fun isCaptchaHost(url: String): Boolean {
+        val host = url.substringAfter("://", url).substringBefore("/").substringBefore(":")
+        return captchaHostRegex.containsMatchIn(host)
+    }
+
+    private fun isPlaceholder(text: String): Boolean =
+        text.contains("tidak ditemukan", true) || text.contains("segera hadir", true)
 
     private suspend fun fetch(url: String): Document {
         val res = app.get(url, headers = mapOf("User-Agent" to ua, "Referer" to "$mainUrl/"))
@@ -79,8 +95,11 @@ class OtakudesuProvider : MainAPI() {
         val href = resolveUrl(anchor.attr("href"))
         if (!href.contains("/anime/")) return null
         val title = li.select("h2.jdlflm").firstOrNull()?.text()?.trim()
-            ?.ifBlank { null } ?: anchor.attr("title").trim()
-        if (title.length < 2) return null
+            ?.trimStart(':', ' ')?.ifBlank { null }
+            ?: anchor.attr("title").trim().ifBlank { null }
+            ?: li.select("img").firstOrNull()?.attr("alt")?.trim()?.ifBlank { null }
+            ?: return null
+        if (title.length < 2 || isPlaceholder(title)) return null
         val poster = li.select("div.thumbz img, img").firstOrNull()?.let { img ->
             listOf("src", "data-src", "data-lazy-src")
                 .firstNotNullOfOrNull { attr ->
@@ -94,8 +113,12 @@ class OtakudesuProvider : MainAPI() {
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         val doc = fetch(request.data + page + "/")
-        val cards = doc.select("div.venz > ul > li").mapNotNull { cardFrom(it) }
+        var cards = doc.select("div.venz > ul > li").mapNotNull { cardFrom(it) }
             .distinctBy { it.url }
+        if (cards.isEmpty()) {
+            cards = doc.select("ul.chivsrc > li, div.venz li")
+                .mapNotNull { cardFrom(it) }.distinctBy { it.url }
+        }
         return newHomePageResponse(
             if (cards.isEmpty()) emptyList()
             else listOf(HomePageList(request.name, cards)),
@@ -112,8 +135,8 @@ class OtakudesuProvider : MainAPI() {
                 ?: li.select("a[href]").firstOrNull() ?: return@mapNotNull null
             val href = resolveUrl(anchor.attr("href"))
             if (!href.contains("/anime/")) return@mapNotNull null
-            val title = anchor.text().trim()
-            if (title.length < 2) return@mapNotNull null
+            val title = anchor.text().trim().trimStart(':', ' ')
+            if (title.length < 2 || isPlaceholder(title)) return@mapNotNull null
             val poster = li.select("img").firstOrNull()?.attr("src")
                 ?.takeIf { it.startsWith("http") }
             newAnimeSearchResponse(title, href, TvType.Anime) { posterUrl = poster }
@@ -133,15 +156,24 @@ class OtakudesuProvider : MainAPI() {
         fun infoText(vararg keys: String): String? {
             for (key in keys) {
                 val row = info[key] ?: continue
-                val value = row.select("span").firstOrNull()?.ownText()?.trim()
-                    ?.ifBlank { null }
-                    ?: row.text().substringAfter(':', "").trim()
+                // Row markup: <p><span><b>Judul</b>: X</span></p>, so
+                // span.ownText() is ": X". Strip label and colon.
+                val label = row.select("b").firstOrNull()?.text()?.trim()
+                    ?.trimEnd(':').orEmpty()
+                val value = row.text().trim()
+                    .removePrefix(label).trim().trimStart(':', ' ').trim()
+                    .ifBlank {
+                        row.select("span").firstOrNull()?.ownText()
+                            ?.trim()?.trimStart(':', ' ')?.trim().orEmpty()
+                    }
                 if (value.isNotEmpty()) return value
             }
             return null
         }
-        val title = infoText("judul", "title")
+        val title = infoText("judul", "title")?.trimStart(':', ' ')
             ?: doc.select("h1").firstOrNull()?.text()?.trim()
+                ?.replace(Regex("(?i)\\s*subtitle indonesia\\s*$"), "")
+                ?.trimStart(':', ' ')?.trim()?.ifBlank { null }
             ?: return null
         val poster = doc.select("div.fotoanime img").firstOrNull()?.attr("src")
             ?.takeIf { it.startsWith("http") }
@@ -157,21 +189,59 @@ class OtakudesuProvider : MainAPI() {
         val typeText = infoText("tipe", "type").orEmpty()
         val type = typeOf(typeText.ifBlank { title })
 
-        val episodeList = doc.select("div.episodelist").lastOrNull()
-        val episodes = episodeList?.select("ul > li a[href]")?.mapNotNull { anchor ->
-            val href = resolveUrl(anchor.attr("href"))
-            if (!href.startsWith("http")) return@mapNotNull null
-            val label = anchor.text().trim()
-            if (label.contains("batch", true)) return@mapNotNull null
-            val epNum = Regex("(?i)episode\\s*0*(\\d+)").find(label)
-                ?.groupValues?.get(1)?.toIntOrNull()
-                ?: Regex("(?i)episode-0*(\\d+)").find(href)
-                    ?.groupValues?.get(1)?.toIntOrNull()
-            newEpisode(href) {
-                episode = epNum
-                name = label.ifBlank { epNum?.let { "Episode $it" } }
+        // Classify across every div.episodelist: satuan (/episode/)
+        // beats batch (/batch/ or an "Episode 1 - 12" range label);
+        // batch shows only when there is no satuan list at all.
+        val satuan = mutableListOf<com.lagradost.cloudstream3.Episode>()
+        val batch = mutableListOf<com.lagradost.cloudstream3.Episode>()
+        for (list in doc.select("div.episodelist")) {
+            val heading = list.select(".monktit, span").firstOrNull()
+                ?.ownText()?.trim().orEmpty()
+            for (anchor in list.select("ul > li a[href], a[href]")) {
+                val href = resolveUrl(anchor.attr("href"))
+                if (!href.startsWith("http")) continue
+                val label = anchor.text().trim()
+                if (label.isBlank() || isPlaceholder(label)) continue
+                val range = Regex(
+                    "(?i)episode\\s*0*(\\d+)\\s*[\u2013\\-]\\s*0*(\\d+)"
+                ).find(label)
+                val isBatch = href.contains("/batch/") ||
+                    heading.contains("batch", true) ||
+                    label.contains("batch", true) || range != null
+                if (isBatch) {
+                    val name = when {
+                        range != null ->
+                            "Batch Episode ${range.groupValues[1]} - ${range.groupValues[2]}" +
+                                if (label.contains("(End)", true)) " (End)" else ""
+                        label.contains("batch", true) -> label
+                            .replace(Regex("(?i)\\s*subtitle indonesia\\s*$"), "")
+                            .trim()
+                        else -> "Batch"
+                    }
+                    batch.add(newEpisode(href) { this.name = name })
+                } else if (href.contains("/episode/")) {
+                    val epNum = Regex("(?i)episode\\s*0*(\\d+)").find(label)
+                        ?.groupValues?.get(1)?.toIntOrNull()
+                        ?: Regex("(?i)episode-0*(\\d+)").find(href)
+                            ?.groupValues?.get(1)?.toIntOrNull()
+                    satuan.add(newEpisode(href) {
+                        episode = epNum
+                        name = epNum?.let { "Episode $it" }
+                            ?: label.replace(
+                                Regex("(?i)\\s*subtitle indonesia\\s*$"), ""
+                            ).trim().ifBlank { null }
+                    })
+                }
             }
-        }?.distinctBy { it.data }?.reversed().orEmpty()
+        }
+        val episodes = when {
+            satuan.isNotEmpty() -> satuan.distinctBy { it.data }
+                .sortedBy { it.episode ?: Int.MAX_VALUE }
+            batch.isNotEmpty() -> batch.distinctBy { it.data }
+            type == TvType.AnimeMovie ->
+                listOf(newEpisode(url) { episode = 1; name = title })
+            else -> emptyList()
+        }
 
         return newTvSeriesLoadResponse(title, url, type, episodes) {
             posterUrl = poster
@@ -200,7 +270,7 @@ class OtakudesuProvider : MainAPI() {
             val src = resolveUrl(iframe.attr("src"))
             if (src.isBlank() || src.startsWith(mainUrl)) continue
             if (!seen.add(src)) continue
-            found = emitLink(src, data, Qualities.Unknown.value, subtitleCallback, callback) || found
+            found = emitLink(src, "$mainUrl/", Qualities.Unknown.value, subtitleCallback, callback) || found
         }
 
         found = loadMirrors(doc, data, seen, subtitleCallback, callback) || found
@@ -209,16 +279,24 @@ class OtakudesuProvider : MainAPI() {
             val quality = Regex("(\\d{3,4})[pP]").find(li.select("strong").text())
                 ?.groupValues?.get(1)?.toIntOrNull() ?: Qualities.Unknown.value
             for (anchor in li.select("a[href]")) {
-                var href = resolveUrl(anchor.attr("href"))
-                if (!href.startsWith("http") || href.startsWith(mainUrl)) continue
-                if (captchaHosts.any { href.contains(it, true) }) continue
+                val href = resolveUrl(anchor.attr("href"))
+                if (!href.startsWith("http") || href.contains("javascript", true)) continue
                 if (!seen.add(href)) continue
-                if (href.contains("acefile" + ".co")) {
-                    Regex("(?:/f/|/file/)(\\w+)").find(href)?.let {
-                        href = "https://acefile" + ".co/player/${it.groupValues[1]}"
+                // Download anchors are often shortlinks; resolve the
+                // redirect first, then apply the captcha-host check.
+                var target = runCatching {
+                    app.get(href, headers = mapOf(
+                        "User-Agent" to ua, "Referer" to "$mainUrl/"
+                    )).url
+                }.getOrNull()?.takeIf { it.isNotBlank() } ?: href
+                if (target.startsWith(mainUrl) || isCaptchaHost(target)) continue
+                if (!seen.add(target) && target != href) continue
+                if (target.contains("acefile" + ".co")) {
+                    Regex("(?:/f/|/file/)(\\w+)").find(target)?.let {
+                        target = "https://acefile" + ".co/player/${it.groupValues[1]}"
                     }
                 }
-                found = emitLink(href, data, quality, subtitleCallback, callback) || found
+                found = emitLink(target, "$mainUrl/", quality, subtitleCallback, callback) || found
             }
         }
         return found
@@ -231,20 +309,30 @@ class OtakudesuProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit,
     ): Boolean {
-        val mirrors = doc.select("div.mirrorstream > ul > li a[data-content]")
+        val mirrors = doc.select(
+            "div.mirrorstream > ul > li a[data-content], div.mirrorstream a[data-content]"
+        ).distinctBy { it.attr("data-content") }
         if (mirrors.isEmpty()) return false
-        val script = doc.select("script").map { it.data() }
-            .firstOrNull { it.contains("__x__nonce") || it.contains("admin-ajax") }
-            ?: return false
-        val nonceAction = Regex("""data:\{action:"([^"]+)"""").find(script)
-            ?.groupValues?.get(1)
-            ?: Regex("""action:\s*"([a-f0-9]{32})"""").find(script)?.groupValues?.get(1)
-            ?: return false
-        val embedAction = Regex("""nonce:[^,]+,action:"([^"]+)"""").find(script)
-            ?.groupValues?.get(1)
-            ?: Regex("""nonce[^,]*,\s*action:\s*"([a-f0-9]{32})"""").find(script)
+        // The nonce/embed actions live in the __x__nonce script; other
+        // admin-ajax scripts on the page must not win.
+        val scripts = doc.select("script").map { it.data() }.filter { it.isNotBlank() }
+        val candidates = scripts.filter { it.contains("__x__nonce") } +
+            scripts.filter { it.contains("mirrorstream") && !it.contains("__x__nonce") } +
+            scripts.filter { it.contains("admin-ajax") }.reversed()
+        var nonceAction: String? = null
+        var embedAction: String? = null
+        for (script in candidates) {
+            nonceAction = Regex("""data:\{action:"([^"]+)"""").find(script)
                 ?.groupValues?.get(1)
-            ?: return false
+                ?: Regex("""action:\s*"([a-f0-9]{32})"""").find(script)
+                    ?.groupValues?.get(1)
+            embedAction = Regex("""nonce:[^,]+,action:"([^"]+)"""").find(script)
+                ?.groupValues?.get(1)
+                ?: Regex("""nonce[^,]*,\s*action:\s*"([a-f0-9]{32})"""")
+                    .find(script)?.groupValues?.get(1)
+            if (nonceAction != null && embedAction != null) break
+        }
+        if (nonceAction == null || embedAction == null) return false
 
         val ajaxUrl = "$mainUrl/wp-admin/admin-ajax.php"
         val headers = mapOf(
@@ -255,13 +343,15 @@ class OtakudesuProvider : MainAPI() {
         val nonceText = runCatching {
             app.post(ajaxUrl, data = mapOf("action" to nonceAction), headers = headers).text
         }.getOrNull() ?: return false
-        val nonce = Regex(""""data"\s*:\s*"([^"]+)"""").find(nonceText)?.groupValues?.get(1)
+        val nonce = Regex(""""data"\s*:\s*"([^"]+)"""").find(nonceText)
+            ?.groupValues?.get(1)
+            ?: nonceText.trim().takeIf { it.length in 8..64 && !it.contains("<") }
             ?: return false
 
         var found = false
         for (anchor in mirrors) {
             val label = anchor.text().trim()
-            if (captchaHosts.any { label.contains(it, true) }) continue
+            if (label.contains("mega", true) || isCaptchaHost(label)) continue
             val decoded = runCatching {
                 String(Base64.decode(anchor.attr("data-content"), Base64.DEFAULT), Charsets.UTF_8)
             }.getOrNull() ?: continue
@@ -269,8 +359,8 @@ class OtakudesuProvider : MainAPI() {
                 ?: continue
             val i = Regex(""""i"\s*:\s*"?(\d+)"?""").find(decoded)?.groupValues?.get(1)
                 ?: continue
-            val q = Regex(""""q"\s*:\s*"([^"]+)"""").find(decoded)?.groupValues?.get(1)
-                ?: continue
+            val q = Regex(""""q"\s*:\s*"?([^",}]+)"?""").find(decoded)
+                ?.groupValues?.get(1)?.trim() ?: continue
             val quality = Regex("(\\d{3,4})").find(q)?.groupValues?.get(1)?.toIntOrNull()
                 ?: Qualities.Unknown.value
             val embedText = runCatching {
@@ -284,14 +374,21 @@ class OtakudesuProvider : MainAPI() {
                 ).text
             }.getOrNull() ?: continue
             val encoded = Regex(""""data"\s*:\s*"([^"]+)"""").find(embedText)
-                ?.groupValues?.get(1) ?: continue
-            val embedHtml = runCatching {
-                String(Base64.decode(encoded, Base64.DEFAULT), Charsets.UTF_8)
-            }.getOrNull() ?: continue
-            val src = Jsoup.parse(embedHtml).select("iframe[src]").firstOrNull()
-                ?.attr("src")?.let { resolveUrl(it) } ?: continue
-            if (src.isBlank() || !seen.add(src)) continue
-            found = emitLink(src, pageUrl, quality, subtitleCallback, callback) || found
+                ?.groupValues?.get(1)
+            val embedHtml = encoded?.let {
+                runCatching {
+                    String(Base64.decode(it, Base64.DEFAULT), Charsets.UTF_8)
+                }.getOrNull()
+            } ?: embedText
+            val src = Jsoup.parse(embedHtml).select("iframe").firstOrNull()
+                ?.let { resolveUrl(it.attr("data-src").ifEmpty { it.attr("src") }) }
+                ?.takeIf { it.startsWith("http") }
+                ?: Regex("""(?i)(?:src|file)["']?\s*[:=]\s*["'](https?://[^"']+)""")
+                    .find(embedHtml.replace("\\/", "/"))
+                    ?.groupValues?.get(1)?.let { resolveUrl(it) }
+                ?: continue
+            if (src.isBlank() || src.startsWith(mainUrl) || !seen.add(src)) continue
+            found = emitLink(src, "$mainUrl/", quality, subtitleCallback, callback) || found
         }
         return found
     }
@@ -303,7 +400,7 @@ class OtakudesuProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit,
     ): Boolean {
-        if (captchaHosts.any { url.contains(it, true) }) return false
+        if (isCaptchaHost(url)) return false
         Regex("pixeldrain" + "\\.com/(?:u|api/file)/([A-Za-z0-9]+)").find(url)?.let { match ->
             callback(
                 newExtractorLink(
@@ -358,4 +455,39 @@ class OtakudesuProvider : MainAPI() {
         val emitted = collected.isNotEmpty()
         return emitted
     }
+}
+
+/**
+ * Mirror hosts the built-in extractor list does not cover (it has
+ * desustream.me/odchan, /arcg, /desudrive, /odvip only). Without
+ * these, loadExtractor drops every desustream mirror link.
+ */
+class DesuMoedesu : JWPlayer() {
+    override val name = "Moedesu"
+    override val mainUrl = "https://desustream.me/moedesu/"
+}
+
+class DesuBetaPlayer : JWPlayer() {
+    override val name = "DesuBeta"
+    override val mainUrl = "https://desustream.me/beta/"
+}
+
+class DesuHdPlayer : JWPlayer() {
+    override val name = "Desudesuhd"
+    override val mainUrl = "https://desustream.me/desudesuhd/"
+}
+
+class DesustreamInfoPlayer : JWPlayer() {
+    override val name = "DesustreamInfo"
+    override val mainUrl = "https://desustream.info"
+}
+
+class UpdesuPlayer : JWPlayer() {
+    override val name = "Updesu"
+    override val mainUrl = "https://desustream.info/dstream/updesu"
+}
+
+class OdvidhidePlayer : Filesim() {
+    override val name = "Odvidhide"
+    override var mainUrl = "https://odvidhide.com"
 }
