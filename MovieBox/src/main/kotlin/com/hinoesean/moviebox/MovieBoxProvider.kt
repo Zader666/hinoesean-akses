@@ -685,43 +685,152 @@ class MovieBoxProvider : MainAPI() {
         return null
     }
 
+    private fun isNoticeUrl(url: String): Boolean {
+        val u = url.lowercase()
+        return u.contains("macdn.aoneroom.com/other/") || u.contains("/notice.mp4") ||
+            u.contains("/preview/")
+    }
+
+    private suspend fun fetchDetectorData(subjectId: String): DetectorData? {
+        val attempts = listOf(
+            Triple("IN", "Asia/Calcutta", false to true),
+            Triple("US", "America/New_York", true to true),
+            Triple("ID", "Asia/Jakarta", false to false),
+        )
+        for ((region, timezone, flags) in attempts) {
+            val url = "https://api3.aoneroom.com/wefeed-mobile-bff/subject-api/get" +
+                "?subjectId=$subjectId"
+            try {
+                val res = app.get(
+                    url,
+                    headers = mobileHeaders(url, region, timezone, flags.first, flags.second),
+                )
+                val data = tryParseJson<Envelope<DetectorData>>(res.text)?.data
+                if (!data?.resourceDetectors.isNullOrEmpty()) return data
+                if (data != null && !data.dubs.isNullOrEmpty()) return data
+            } catch (_: Exception) {
+            }
+        }
+        return null
+    }
+
+    /**
+     * Detector links: subject-api/get carries resourceDetectors[].resolutionList[]
+     * with the real signed CDN files even when play-info answers with the dummy
+     * clip. Parent movie entries may have none; their dubs point at per-language
+     * subjects that do. Notice entries are retried through resource-position/v2
+     * with the real resourceId and the dummy URL as failUrl.
+     */
     private suspend fun emitDetectorStreams(
         payload: PlayPayload,
         callback: (com.lagradost.cloudstream3.utils.ExtractorLink) -> Unit,
     ): Boolean {
         ensureGuestToken()
         var emitted = false
-        val paths = mutableListOf<String>()
-        for (variant in payload.variants()) {
-            paths.add("get?subjectId=${variant.subjectId}")
-            paths.add(
-                "resource-position/v2?subjectId=${variant.subjectId}" +
-                    "&se=${variant.se}&ep=${variant.ep}&resolution=1080"
-            )
-            paths.add(
-                "resource-position/v2?subjectId=${variant.subjectId}" +
-                    "&se=${variant.se}&ep=${variant.ep}&resolution=720"
-            )
+        val queue = ArrayDeque<Pair<String, String?>>()
+        queue.add(payload.subjectId to null)
+        var visited = 0
+        while (queue.isNotEmpty() && visited < 13) {
+            val (subjectId, language) = queue.removeFirst()
+            visited++
+            val data = fetchDetectorData(subjectId) ?: continue
+            val entries = data.resourceDetectors.orEmpty()
+                .flatMap { it.resolutionList.orEmpty() }
+                .filter { entry ->
+                    payload.ep == 0 ||
+                        (entry.se == payload.se && entry.ep == payload.ep)
+                }
+            for (entry in entries) {
+                val link = entry.resourceLink?.takeIf { it.isNotBlank() }
+                    ?: entry.url?.takeIf { it.isNotBlank() } ?: continue
+                val duration = entry.duration ?: 0
+                val sizeBytes = entry.size?.replace(",", "")?.toLongOrNull() ?: 0L
+                val notice = isNoticeUrl(link) ||
+                    (duration in 1..900) ||
+                    (sizeBytes in 1..1_500_000L)
+                if (notice) {
+                    val resourceId = entry.resourceId?.takeIf { it.isNotBlank() }
+                        ?: entry.id?.takeIf { it.isNotBlank() } ?: continue
+                    if (emitResourcePosition(subjectId, resourceId, link, entry, callback)) {
+                        emitted = true
+                    }
+                    continue
+                }
+                if (!emittedUrls.add(link)) continue
+                val label = entry.resolution?.takeIf { it.isNotBlank() }
+                    ?.let { if (it.endsWith("p")) it else "${it}p" } ?: "Auto"
+                val type = when {
+                    link.contains(".mpd", true) -> ExtractorLinkType.DASH
+                    link.contains(".m3u8", true) -> ExtractorLinkType.M3U8
+                    else -> ExtractorLinkType.VIDEO
+                }
+                callback(
+                    newExtractorLink(
+                        source = "MovieBox",
+                        name = "MovieBox $label" +
+                            (language?.let { " $it" } ?: ""),
+                        url = link,
+                        type = type,
+                    ) {
+                        quality = getQualityFromName(label)
+                        headers = mapOf("User-Agent" to playUa)
+                    }
+                )
+                emitted = true
+            }
+            if (!emitted && payload.ep == 0) {
+                val dubs = data.dubs.orEmpty() + data.subject?.dubs.orEmpty()
+                for (dub in dubs) {
+                    val dubId = dub.subjectId?.takeIf { it.isNotBlank() } ?: continue
+                    if (dubId != subjectId) queue.add(dubId to dub.lanName)
+                }
+            }
+            if (emitted) break
         }
-        for (path in paths) {
-            val url = "https://api3.aoneroom.com/wefeed-mobile-bff/subject-api/$path"
+        return emitted
+    }
+
+    private suspend fun emitResourcePosition(
+        subjectId: String,
+        resourceId: String,
+        failUrl: String,
+        entry: DetectorEntry,
+        callback: (com.lagradost.cloudstream3.utils.ExtractorLink) -> Unit,
+    ): Boolean {
+        val query = "subjectId=${URLEncoder.encode(subjectId, "UTF-8")}" +
+            "&resourceId=${URLEncoder.encode(resourceId, "UTF-8")}" +
+            "&failUrl=${URLEncoder.encode(failUrl, "UTF-8")}" +
+            "&failCode=404&resourceNum=0&isVip=true"
+        val attempts = listOf(
+            Triple("IN", "Asia/Calcutta", false to true),
+            Triple("US", "America/New_York", true to true),
+        )
+        for ((region, timezone, flags) in attempts) {
+            val url = "https://api3.aoneroom.com/wefeed-mobile-bff/subject-api/" +
+                "resource-position/v2?$query"
             val text = try {
-                app.get(url, headers = mobileHeaders(url, "IN", "Asia/Calcutta")).text
+                app.get(
+                    url,
+                    headers = mobileHeaders(url, region, timezone, flags.first, flags.second),
+                ).text
             } catch (_: Exception) {
                 continue
             }
             val urls = Regex("""https?://[^"\s]+""").findAll(text)
-                .map { it.value.replace("\\u0026", "&").replace("\\/", "/") }
+                .map { it.value.replace("\u0026", "&").replace("\/", "/") }
                 .filter { candidate ->
                     (candidate.contains(".mp4", true) ||
                         candidate.contains(".m3u8", true) ||
-                        candidate.contains(".mpd", true)) &&
-                        !candidate.contains("macdn.aoneroom.com/other/", true) &&
-                        !candidate.contains("/preview/", true)
+                        candidate.contains(".mpd", true) ||
+                        candidate.contains(".mkv", true)) &&
+                        !isNoticeUrl(candidate)
                 }
                 .distinct()
+            var emitted = false
             for (streamUrl in urls) {
                 if (!emittedUrls.add(streamUrl)) continue
+                val label = entry.resolution?.takeIf { it.isNotBlank() }
+                    ?.let { if (it.endsWith("p")) it else "${it}p" } ?: "Auto"
                 val type = when {
                     streamUrl.contains(".mpd", true) -> ExtractorLinkType.DASH
                     streamUrl.contains(".m3u8", true) -> ExtractorLinkType.M3U8
@@ -730,18 +839,19 @@ class MovieBoxProvider : MainAPI() {
                 callback(
                     newExtractorLink(
                         source = "MovieBox",
-                        name = "MovieBox",
+                        name = "MovieBox $label",
                         url = streamUrl,
                         type = type,
                     ) {
+                        quality = getQualityFromName(label)
                         headers = mapOf("User-Agent" to playUa)
                     }
                 )
                 emitted = true
             }
-            if (emitted) break
+            if (emitted) return true
         }
-        return emitted
+        return false
     }
 
     private suspend fun fetchWebPlay(payload: PlayPayload): PlayData? {
@@ -754,16 +864,33 @@ class MovieBoxProvider : MainAPI() {
     }
 
     private suspend fun fetchWebPlayVariant(payload: PlayPayload): PlayData? {
-        val url = "$h5Base/subject/play?subjectId=${payload.subjectId}" +
-            "&detailPath=${URLEncoder.encode(payload.detailPath, "UTF-8")}" +
-            "&se=${payload.se}&ep=${payload.ep}"
-        val headers = webHeaders().toMutableMap().apply {
-            put("X-Forwarded-For", "1.1.1.1")
-            put("CF-Connecting-IP", "1.1.1.1")
-            put("X-Real-IP", "1.1.1.1")
+        // Web-player domains used by working clients; the visitor token rides
+        // along via webHeaders, referer is the watch site.
+        val domains = listOf(
+            "https://movieboxwatch.com",
+            "https://movie-box.co",
+            "https://h5-api.aoneroom.com",
+            "https://moviebox.ph",
+            "https://movieboxonline.net",
+        )
+        for (domain in domains) {
+            val url = "$domain/wefeed-h5api-bff/subject/play?subjectId=${payload.subjectId}" +
+                "&detailPath=${URLEncoder.encode(payload.detailPath, "UTF-8")}" +
+                "&se=${payload.se}&ep=${payload.ep}"
+            val headers = webHeaders().toMutableMap().apply {
+                put("X-Forwarded-For", "1.1.1.1")
+                put("CF-Connecting-IP", "1.1.1.1")
+                put("X-Real-IP", "1.1.1.1")
+                put("Referer", "https://movieboxwatch.com/")
+            }
+            val data = try {
+                tryParseJson<Envelope<PlayData>>(app.get(url, headers = headers).text)?.data
+            } catch (_: Exception) {
+                null
+            }
+            if (hasRealStreams(data)) return data
         }
-        val data = tryParseJson<Envelope<PlayData>>(app.get(url, headers = headers).text)?.data
-        return data?.takeIf { hasRealStreams(it) }
+        return null
     }
 
     // ------------------------------------------- signed mobile subject-api
@@ -800,15 +927,26 @@ class MovieBoxProvider : MainAPI() {
 
     private fun clientBuild(): String {
         val now = System.currentTimeMillis()
-        val ident = "${now / 1000}${((now % 1000) * 1000).toString().padStart(6, '0')}" +
+        val ident = "${now / 1000}${(now % 1000).toString().padStart(3, '0')}000" +
             (0..999).random().toString()
         val secret = "03d4b741632d136bc23e2de4c6adcdb7712f1980b619c183221801730bbd0410"
         return "$ident.${md5Hex((secret + "oneroom" + ident).toByteArray(Charsets.UTF_8))}"
     }
 
-    private fun mobileHeaders(url: String, region: String, timezone: String): Map<String, String> {
+    private fun mobileHeaders(
+        url: String,
+        region: String,
+        timezone: String,
+        legacyIdentity: Boolean = false,
+        withheldViewer: Boolean = false,
+    ): Map<String, String> {
         val timestamp = System.currentTimeMillis()
-        val info = """{"package_name":"com.community.oneroom","version_name":"4.0.03.1028.03","version_code":50020133,"os":"android","os_version":"14","device_id":"$deviceId","install_store":"official","gaid":"1b2212c1-dadf-43c3-a0c8-bd6ce48ae22d","brand":"Google","model":"Pixel 8","system_language":"en","net":"NETWORK_WIFI","region":"$region","timezone":"$timezone","sp_code":"21403"}"""
+        val buildTag = clientBuild()
+        val info = if (legacyIdentity) {
+            """{"package_name":"com.community.oneroom","version_name":"4.0.01.0813.03","version_code":50020119,"os":"android","os_version":"14","install_ch":"ps","device_id":"$deviceId","install_store":"ps","gaid":"1b2212c1-dadf-43c3-a0c8-bd6ce48ae22d","brand":"Google","model":"Pixel 8","system_language":"en","net":"NETWORK_WIFI","region":"US","timezone":"$timezone","sp_code":"40401","X-Play-Mode":"2","X-Client-Build":"$buildTag"}"""
+        } else {
+            """{"package_name":"com.community.oneroom","version_name":"4.0.03.1028.03","version_code":50020133,"os":"android","os_version":"14","device_id":"$deviceId","install_store":"official","gaid":"1b2212c1-dadf-43c3-a0c8-bd6ce48ae22d","brand":"Google","model":"Pixel 8","system_language":"en","net":"NETWORK_WIFI","region":"$region","timezone":"$timezone","sp_code":"21403","X-Client-Build":"$buildTag"}"""
+        }
         val headers = mutableMapOf(
             "User-Agent" to "com.community.oneroom/50020133 (Linux; U; Android 14; en_IN; Pixel 8; Build/UD1A.230803.041; Cronet/145.0.7582.0)",
             "Accept" to "application/json",
@@ -818,8 +956,10 @@ class MovieBoxProvider : MainAPI() {
             "x-client-info" to info,
             "x-client-status" to "0",
             "x-play-mode" to "2",
-            "x-client-build" to clientBuild(),
+            "x-client-build" to buildTag,
+            "x-forwarded-for" to "1.1.1.1",
         )
+        if (withheldViewer) headers["cloudfront-viewer-address"] = "0.0.0.0:443"
         guestToken?.let { headers["Authorization"] = "Bearer $it" }
         return headers
     }
@@ -846,13 +986,21 @@ class MovieBoxProvider : MainAPI() {
 
     private suspend fun fetchMobilePlay(payload: PlayPayload): PlayData? {
         ensureGuestToken()
-        val regions = listOf("ID" to "Asia/Jakarta", "IN" to "Asia/Calcutta")
+        val attempts = listOf(
+            Triple("ID", "Asia/Jakarta", false to false),
+            Triple("IN", "Asia/Calcutta", false to true),
+            Triple("US", "America/New_York", true to false),
+            Triple("US", "America/New_York", true to true),
+        )
         for (variant in payload.variants())
-        for ((region, timezone) in regions) {
+        for ((region, timezone, flags) in attempts) {
             val url = "https://api3.aoneroom.com/wefeed-mobile-bff/subject-api/play-info/v2" +
                 "?subjectId=${variant.subjectId}&se=${variant.se}&ep=${variant.ep}"
             try {
-                val res = app.get(url, headers = mobileHeaders(url, region, timezone))
+                val res = app.get(
+                    url,
+                    headers = mobileHeaders(url, region, timezone, flags.first, flags.second),
+                )
                 val data = tryParseJson<Envelope<PlayData>>(res.text)?.data
                 if (hasRealStreams(data)) return data
             } catch (_: Exception) {
