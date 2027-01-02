@@ -23,10 +23,10 @@
     },
     {
         "iconUrl": "https://ashamefansub.github.io/img/favicon.ico",
-        "fileHash": "sha256-14addfeedd4c272bbe20d1b97dc470fa878a5d0a3bcac757b3c66d766b5d402e",
+        "fileHash": "sha256-42217c38e952778613727bfc3c065cbb1793ef8fd20cb580d842e70f12de5075",
         "apiVersion": 1,
         "repositoryUrl": "https://github.com/Zader666/hinoesean-akses",
-        "fileSize": 19590,
+        "fileSize": 21621,
         "status": 1,
         "language": "id",
         "authors": [
@@ -36,7 +36,7 @@
             "TvSeries",
             "Movie"
         ],
-        "version": 1,
+        "version": 2,
         "internalName": "Ashame",
         "description": "Ashame Fansub - Drama & Movie Jepang Sub Indo",
         "url": "https://raw.githubusercontent.com/Zader666/hinoesean-akses/builds/Ashame.cs3",
