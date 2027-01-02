@@ -56,8 +56,14 @@ class AshameProvider : MainAPI() {
         val poster: String?,
     )
 
+    private val shortenerHosts = listOf("sfl.gl", "pndk.to", "sfe.ad")
+
     private suspend fun fetchText(url: String): String =
-        app.get(url, headers = mapOf("User-Agent" to ua, "Referer" to "$mainUrl/")).text
+        app.get(
+            url,
+            headers = mapOf("User-Agent" to ua, "Referer" to "$mainUrl/"),
+            timeout = 15L,
+        ).text
 
     private suspend fun catalog(path: String): List<Item> {
         val arr = JSONArray(fetchText("$mainUrl$path"))
@@ -166,14 +172,30 @@ class AshameProvider : MainAPI() {
 
     /** Episode/movie download anchors: safelink shorteners only. */
     private fun downloadLinks(doc: org.jsoup.nodes.Document): List<Pair<String, String>> {
-        val hosts = listOf("sfl.gl", "pndk.to", "sfe.ad")
         val seen = mutableSetOf<String>()
         return doc.select("a[href]").mapNotNull { a ->
             val href = a.attr("abs:href").ifEmpty { a.attr("href") }
-            if (hosts.none { href.contains(it) }) return@mapNotNull null
+            if (shortenerHosts.none { href.contains(it) }) return@mapNotNull null
             if (!seen.add(href)) return@mapNotNull null
             a.text().trim() to href
         }
+    }
+
+    /**
+     * Bot-challenge / safelink-interstitial markers. Verified from the VM
+     * 2027-01-02: sfl.gl answers plain HTTP with a Cloudflare managed
+     * challenge (403 "Just a moment...", cf_chl), while pndk.to / sfe.ad
+     * redirect to a safelinkearn ad article that carries no destination
+     * link in its HTML. Neither is bypassed; both simply yield no link.
+     */
+    private fun isBlockedPage(code: Int, body: String): Boolean {
+        if (code == 403 || code == 503) return true
+        val markers = listOf(
+            "just a moment", "cf_chl", "challenges.cloudflare.com",
+            "attention required", "verify you are human", "turnstile",
+            "safelinkearn.com",
+        )
+        return markers.any { body.contains(it, true) }
     }
 
     override suspend fun loadLinks(
@@ -182,49 +204,98 @@ class AshameProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit,
     ): Boolean {
-        val pageUrl = data.substringBefore("|")
-        val shortlinks = if (data.contains("|")) {
-            listOf(data.substringAfter("|"))
-        } else {
-            downloadLinks(Jsoup.parse(fetchText(pageUrl), pageUrl)).map { it.second }
-        }
         var found = false
-        for (short in shortlinks) {
-            // Follow the shortener redirect; a bot-challenge page simply
-            // yields no usable host and is skipped, never bypassed.
-            val finalUrl = try {
-                app.get(
-                    short,
-                    headers = mapOf("User-Agent" to ua, "Referer" to pageUrl),
-                    allowRedirects = true,
-                ).url
-            } catch (_: Exception) {
-                short
+        try {
+            val pageUrl = data.substringBefore("|")
+            val shortlinks = if (data.contains("|")) {
+                listOf(data.substringAfter("|"))
+            } else {
+                // Movie: data is the detail page itself.
+                downloadLinks(Jsoup.parse(fetchText(pageUrl), pageUrl)).map { it.second }
             }
-            when {
-                finalUrl.contains(".mp4", true) || finalUrl.contains(".m3u8", true) -> {
-                    callback(
-                        newExtractorLink(
-                            source = name,
-                            name = name,
-                            url = finalUrl,
-                            type = if (finalUrl.contains(".m3u8", true)) {
-                                ExtractorLinkType.M3U8
-                            } else {
-                                ExtractorLinkType.VIDEO
-                            },
-                        ) { referer = pageUrl }
-                    )
-                    found = true
-                }
-                finalUrl.startsWith("http") &&
-                    !listOf("sfl.gl", "pndk.to", "sfe.ad").any { finalUrl.contains(it) } -> {
-                    if (loadExtractor(finalUrl, pageUrl, subtitleCallback, callback)) {
+            for (short in shortlinks) {
+                try {
+                    if (resolveShortlink(short, pageUrl, subtitleCallback, callback)) {
                         found = true
                     }
+                } catch (e: Exception) {
+                    if (e is java.util.concurrent.CancellationException) throw e
+                    // One bad shortlink must never crash playback.
                 }
             }
+        } catch (e: Exception) {
+            if (e is java.util.concurrent.CancellationException) throw e
         }
         return found
+    }
+
+    /** Follow one safelink redirect chain; true only if a link was emitted. */
+    private suspend fun resolveShortlink(
+        short: String,
+        pageUrl: String,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit,
+    ): Boolean {
+        if (!short.startsWith("http")) return false
+        val response = try {
+            app.get(
+                short,
+                headers = mapOf("User-Agent" to ua, "Referer" to pageUrl),
+                allowRedirects = true,
+                timeout = 15L,
+            )
+        } catch (e: Exception) {
+            if (e is java.util.concurrent.CancellationException) throw e
+            return false
+        }
+        var finalUrl = response.url.takeIf { it.startsWith("http") } ?: return false
+        // Still on the shortener (challenge) or a blocked page: clean
+        // "no links", never a bypass attempt.
+        if (shortenerHosts.any { finalUrl.contains(it) }) return false
+        if (response.code == 403 || response.code == 503) return false
+        // Direct file first, before touching the body (never download a
+        // whole video just to inspect it).
+        val path = finalUrl.substringBefore("?").lowercase()
+        if (path.endsWith(".mp4") || path.endsWith(".mkv") || path.endsWith(".m3u8")) {
+            callback(
+                newExtractorLink(
+                    source = name,
+                    name = name,
+                    url = finalUrl,
+                    type = if (path.endsWith(".m3u8")) {
+                        ExtractorLinkType.M3U8
+                    } else {
+                        ExtractorLinkType.VIDEO
+                    },
+                ) { referer = pageUrl }
+            )
+            return true
+        }
+        val body = try {
+            response.text
+        } catch (_: Exception) {
+            ""
+        }
+        if (isBlockedPage(response.code, body)) return false
+        // A plain meta-refresh to the real host is just another redirect.
+        Regex(
+            """<meta[^>]+http-equiv=["']refresh["'][^>]+content=["'][^"']*url=([^"']+)["']""",
+            RegexOption.IGNORE_CASE,
+        ).find(body)?.groupValues?.get(1)?.trim()?.let { refresh ->
+            if (refresh.startsWith("http") &&
+                shortenerHosts.none { refresh.contains(it) }
+            ) {
+                finalUrl = refresh
+            }
+        }
+        // Real file host (MediaFire / PixelDrain / GoFile / ...): hand it to
+        // CloudStream's extractors, guarded — an extractor throwing here was
+        // the instant bounce-out on the phone.
+        return try {
+            loadExtractor(finalUrl, pageUrl, subtitleCallback, callback)
+        } catch (e: Exception) {
+            if (e is java.util.concurrent.CancellationException) throw e
+            false
+        }
     }
 }
