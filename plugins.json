@@ -66,6 +66,28 @@
         "name": "Kuronime"
     },
     {
+        "iconUrl": "https://kusonime.cc/favicon.ico",
+        "fileHash": "sha256-8083d4f15fad265fc87dbcb2d0dfe11f0ab9544758f79f8657dfaa607f3a0dd8",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/Zader666/hinoesean-akses",
+        "fileSize": 48285,
+        "status": 1,
+        "language": "id",
+        "authors": [
+            "HinoeSean"
+        ],
+        "tvTypes": [
+            "Anime",
+            "AnimeMovie",
+            "OVA"
+        ],
+        "version": 1,
+        "internalName": "Kusonime",
+        "description": "Kusonime - Nonton Anime Sub Indo",
+        "url": "https://raw.githubusercontent.com/Zader666/hinoesean-akses/builds/Kusonime.cs3",
+        "name": "Kusonime"
+    },
+    {
         "iconUrl": "https://tv14.lk21official.cc/favicon.ico",
         "fileHash": "sha256-d2ba0d2cc2c3142109bea4c2dbead2e6c3dfa9f23e31b567fa407e5ead2c4b65",
         "apiVersion": 1,
