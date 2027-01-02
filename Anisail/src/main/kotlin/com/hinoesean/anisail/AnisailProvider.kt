@@ -286,11 +286,16 @@ class AnisailProvider : MainAPI() {
     }
 
     private fun decodeBase64Loose(raw: String): String {
+        // URLDecoder turns a literal '+' (legal standard-base64 in data-em)
+        // into a space, which Base64.getDecoder() then rejects, silently
+        // dropping that mirror. Base64 never contains a real space, so map
+        // it back to '+'; %2B-encoded payloads decode to '+' already.
         val cleaned = try {
             URLDecoder.decode(raw.trim(), "UTF-8")
         } catch (e: Exception) {
             raw.trim()
-        }.replace('-', '+').replace('_', '/')
+        }.replace(' ', '+').replace("\n", "").replace("\r", "").replace("\t", "")
+            .replace('-', '+').replace('_', '/')
         val padded = cleaned + "=".repeat((4 - cleaned.length % 4) % 4)
         return String(Base64.getDecoder().decode(padded), Charsets.UTF_8)
     }
@@ -586,7 +591,7 @@ class AnisailProvider : MainAPI() {
                     val encodedUrl = iframe.substringAfter("url=").substringBefore("&")
                     if (encodedUrl.isBlank()) false else {
                         val realUrl = URLDecoder.decode(encodedUrl, "UTF-8")
-                        emitEmbed(realUrl, pageUrl, server, quality, state, subtitleCallback, callback)
+                        emitEmbed(realUrl, pageUrl, server, quality, state, subtitleCallback, callback, depth + 1)
                     }
                 }
 
@@ -615,7 +620,7 @@ class AnisailProvider : MainAPI() {
                         innerUrl.isBlank() -> false
                         innerUrl.contains(playerPath) || innerUrl.contains("player-kodir") ->
                             extractInternalPlayer(innerUrl, pageUrl, server, quality, state, callback)
-                        else -> emitEmbed(innerUrl, pageUrl, server, quality, state, subtitleCallback, callback)
+                        else -> emitEmbed(innerUrl, pageUrl, server, quality, state, subtitleCallback, callback, depth + 1)
                     }
                 }
 
