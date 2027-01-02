@@ -702,13 +702,13 @@ class OtakudesuProvider : MainAPI() {
      * own and CDNs answered 403), validate it, and hand it to the
      * collector with its tier and score.
      */
-    private fun offerValidated(
+    private suspend fun offerValidated(
         collector: Collector,
         source: String,
         linkName: String,
         url: String,
         type: ExtractorLinkType,
-        referer: String?,
+        referer: String,
         quality: Int,
         linkHeaders: Map<String, String>,
         extractorData: String?,
@@ -720,7 +720,7 @@ class OtakudesuProvider : MainAPI() {
             linkHeaders + ("User-Agent" to ua)
         }
         val checkHeaders = headers +
-            (referer?.takeIf { it.isNotBlank() }
+            (referer.takeIf { it.isNotBlank() }
                 ?.let { mapOf("Referer" to it) } ?: emptyMap())
         val tier = validate(url, checkHeaders)
         val link = newExtractorLink(source, linkName, url, type) {
