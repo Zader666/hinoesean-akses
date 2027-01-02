@@ -137,6 +137,15 @@ class OploverzProvider : MainAPI() {
         return Regex("""(?i)\bmovie\b""").containsMatchIn(title)
     }
 
+    private fun hasType(series: JSONObject, wanted: String): Boolean {
+        if (series.optString("releaseType").equals(wanted, true)) return true
+        val types = series.optJSONArray("releaseTypes") ?: return false
+        for (i in 0 until types.length()) {
+            if (types.opt(i)?.toString().equals(wanted, true)) return true
+        }
+        return false
+    }
+
     private fun cardOf(series: JSONObject): SearchResponse? {
         val slug = series.optString("slug").trim()
         val title = series.optString("title").trim()
@@ -144,10 +153,17 @@ class OploverzProvider : MainAPI() {
         val url = "$mainUrl/series/$slug"
         val poster = posterOf(series)
         val isMovie = isMovie(series, title)
+        val liveAction = hasType(series, "Live Action")
         return if (isMovie) {
-            newMovieSearchResponse(title, url, TvType.AnimeMovie) { posterUrl = poster }
+            newMovieSearchResponse(
+                title, url,
+                if (liveAction) TvType.Movie else TvType.AnimeMovie,
+            ) { posterUrl = poster }
         } else {
-            newAnimeSearchResponse(title, url, TvType.Anime) { posterUrl = poster }
+            newAnimeSearchResponse(
+                title, url,
+                if (liveAction) TvType.TvSeries else TvType.Anime,
+            ) { posterUrl = poster }
         }
     }
 
@@ -216,7 +232,7 @@ class OploverzProvider : MainAPI() {
         if (q.isEmpty()) return emptyList()
         val encoded = URLEncoder.encode(q, "UTF-8")
         return try {
-            cardsFromApi({ p -> "$api/series?q=$encoded&page=$p" }, 1..2)
+            cardsFromApi({ p -> "$api/series?q=$encoded&page=$p&pageSize=50" }, 1..1)
         } catch (e: Exception) {
             if (e is CancellationException) throw e
             emptyList()
@@ -244,9 +260,11 @@ class OploverzProvider : MainAPI() {
             ?.groupValues?.get(1)?.toIntOrNull()
         val isMovie = isMovie(series, title)
 
-        // Episodes come newest-first, 10 per page; take every page
-        // (capped) in parallel batches.
-        val first = fetchJson("$api/series/$slug/episodes?page=1")
+        // Episodes come newest-first; pageSize=50 is the API cap
+        // (verified 2027-01-02), 40 pages cover 2000 episodes
+        // (One Piece: 1180 eps / 24 pages; the old 10-per-page cap
+        // silently dropped everything below ep 781).
+        val first = fetchJson("$api/series/$slug/episodes?page=1&pageSize=50")
         val lastPage = (first?.optJSONObject("meta")?.optInt("lastPage") ?: 1)
             .coerceIn(1, 40)
         val episodeArrays = mutableListOf(first?.optJSONArray("data") ?: JSONArray())
@@ -254,25 +272,43 @@ class OploverzProvider : MainAPI() {
             coroutineScope {
                 val rest = (2..lastPage).map { p ->
                     async {
-                        fetchJson("$api/series/$slug/episodes?page=$p")
+                        fetchJson("$api/series/$slug/episodes?page=$p&pageSize=50")
                             ?.optJSONArray("data") ?: JSONArray()
                     }
                 }.awaitAll()
                 episodeArrays.addAll(rest)
             }
         }
-        val episodeNumbers = episodeArrays.flatMap { array ->
-            (0 until array.length()).mapNotNull {
-                array.optJSONObject(it)?.optString("episodeNumber")
-                    ?.trim()?.toIntOrNull()
+        // episodeNumber is a raw string key, not always a number:
+        // "0" (movies/OVA), "WEBDL", "Special", and JSON null for
+        // 32/264 Movie-tab titles — the site itself routes those as
+        // /episode/null, /episode/WEBDL (verified 2027-01-02; /1 and
+        // /0 404 there). Keep the key verbatim for loadLinks.
+        data class EpEntry(val key: String, val title: String?)
+        val entries = episodeArrays.flatMap { array ->
+            (0 until array.length()).mapNotNull { i ->
+                val item = array.optJSONObject(i) ?: return@mapNotNull null
+                val raw = item.opt("episodeNumber")
+                val key = when {
+                    raw == null || raw == JSONObject.NULL -> "null"
+                    else -> raw.toString().trim().ifBlank { "null" }
+                }
+                val epTitle = item.optString("title").trim()
+                    .takeIf { it.isNotBlank() && it != "null" }
+                EpEntry(key, epTitle)
             }
-        }.distinct().sorted()
+        }.distinctBy { "${it.key}|${it.title}" }
+            .sortedWith(
+                compareBy<EpEntry> { it.key.toIntOrNull() == null }
+                    .thenBy { it.key.toIntOrNull() ?: Int.MAX_VALUE }
+            )
 
-        if (isMovie) {
-            val ep = episodeNumbers.firstOrNull() ?: 1
+        val liveAction = hasType(series, "Live Action")
+        if (isMovie && entries.size <= 1) {
+            val ep = entries.firstOrNull()?.key ?: "null"
             return newMovieLoadResponse(
                 title, url,
-                TvType.AnimeMovie,
+                if (liveAction) TvType.Movie else TvType.AnimeMovie,
                 "$slug|$ep",
             ) {
                 posterUrl = poster
@@ -281,13 +317,17 @@ class OploverzProvider : MainAPI() {
                 this.tags = tags
             }
         }
-        val episodes = episodeNumbers.map { ep ->
-            newEpisode("$slug|$ep") {
-                episode = ep
-                name = "Episode $ep"
+        val episodes = entries.mapIndexed { index, entry ->
+            newEpisode("$slug|${entry.key}") {
+                episode = entry.key.toIntOrNull() ?: (index + 1)
+                name = entry.title ?: "Episode ${entry.key}"
             }
         }
-        return newTvSeriesLoadResponse(title, url, TvType.Anime, episodes) {
+        return newTvSeriesLoadResponse(
+            title, url,
+            if (liveAction) TvType.TvSeries else TvType.Anime,
+            episodes,
+        ) {
             posterUrl = poster
             this.plot = plot
             this.year = year
@@ -400,7 +440,7 @@ class OploverzProvider : MainAPI() {
         val slug = data.substringBefore("|").trim()
         val episode = data.substringAfter("|", "1").trim().ifBlank { "1" }
         if (slug.isBlank()) return false
-        val pageUrl = "$mainUrl/series/$slug/episode/$episode"
+        val pageUrl = "$mainUrl/series/$slug/episode/" + episode.replace(" ", "%20")
         val html = try {
             withTimeoutOrNull(15_000) { fetchText(pageUrl) } ?: return false
         } catch (e: Exception) {
@@ -428,11 +468,28 @@ class OploverzProvider : MainAPI() {
             url.contains("acefile.co") -> "AceFile"
             url.contains("upbolt.to") -> "Upbolt"
             url.contains("4meplayer.pro") -> "4MePlayer"
+            url.contains("krakenfiles.com") -> "Kraken"
+            url.contains("akirabox.com") -> "AkiraBox"
+            url.contains("buzzheavier.com") -> "Buzzheavier"
+            url.contains("uploadwith.me") -> "UploadWithMe"
+            url.contains("mediafire.com") -> "MediaFire"
+            url.contains("pixeldra.in") -> "PixelDrain"
+            url.contains("fileq.net") -> "FileQ"
+            url.contains("gdtot.") -> "GDtot"
+            url.contains("zippyshare.com") -> "Zippyshare"
+            url.contains("sharepoint.com") -> "OneDrive"
+            url.contains("lbx.to") -> "Linkbox"
+            url.contains("drive.google.com") -> "GoogleDrive"
+            url.contains("mirrored.to") || url.contains("mir.cr") -> "Mirror"
             else -> "Server"
         }
         fun add(url: String, label: String, qualityHint: Int = Qualities.Unknown.value) {
             val clean = url.trim().trimEnd('"', ',', ']', ')')
             if (!clean.startsWith("http")) return
+            // Batch archives (.rar/.zip) cannot stream.
+            if (Regex("""\.(?:rar|zip)(?:\?|$)""", RegexOption.IGNORE_CASE)
+                    .containsMatchIn(clean)
+            ) return
             // Vikingfile download is captcha-gated; safelinks skipped.
             if (listOf(
                     "vikingfile.com", "vik1ngf1le", "sfe.ad", "sfl.gl",
@@ -459,44 +516,74 @@ class OploverzProvider : MainAPI() {
             .findAll(unescaped).forEach { match ->
                 val source = match.groupValues[1]
                 val url = match.groupValues[2]
-                val label = hostLabel(url) +
-                    if (source.contains("mkv", true) || source.contains("x265", true)) {
-                        " MKV"
-                    } else {
-                        ""
-                    }
+                val label = hostLabel(url) + when {
+                    source.contains("x265", true) -> " x265"
+                    source.contains("mkv", true) -> " MKV"
+                    else -> ""
+                }
                 add(url, label, getQualityFromName(source))
             }
-        // download_links entries: {host:"FILEDON",url:"..."} inside
-        // {format:"mp4"|"mkv | versi hemat",resolutions:[{quality:"480p",
-        // download_links:[...]}]}. Verified Zombie ep1: mp4 480p/720p
-        // and x265 mkv 480p/720p are four different files/sizes.
-        Regex(""""?host"?\s*:\s*"([^"]+)"\s*,\s*"?url"?\s*:\s*"(https?://[^"]+)"""")
-            .findAll(unescaped).forEach { match ->
-                val before = unescaped.substring(
-                    maxOf(0, match.range.first - 400), match.range.first,
-                )
-                val quality = Regex(""""?quality"?\s*:\s*"(\d{3,4})p"""")
-                    .findAll(before).lastOrNull()?.groupValues?.get(1)?.toIntOrNull()
-                    ?: Qualities.Unknown.value
-                val format = Regex(""""?format"?\s*:\s*"([^"]+)"""")
-                    .findAll(before).lastOrNull()?.groupValues?.get(1).orEmpty()
-                val url = match.groupValues[2]
-                val label = hostLabel(url) +
-                    if (format.contains("mkv", true) || format.contains("x265", true)) {
-                        " MKV"
-                    } else {
-                        ""
+        // download_links entries live in
+        // downloadUrl:[{format:"mp4"|"mkv"|"x265 mkv | versi hemat"|
+        // "4K mp4 x265"|"BATCH HD",resolutions:[{quality:"480p"|"480p "|
+        // "4k"|"HD"|"10bit",download_links:[{host:"GD"|"FILEDON"|"FILEQ"|
+        // "AKIRA"|...,url:"..."}]}]}]. Track format/quality as state while
+        // scanning in payload order: a fixed lookback window mislabels
+        // later resolutions (mkv 1080p lost its MKV tag and collided in
+        // dedupe with mp4 1080p; "4k" fell back to the previous 1080p and
+        // "4K mp4 x265" was tagged MKV — One Piece ep1180 / Conan Movie
+        // 29, verified 2027-01-02). Host label comes from the URL, else
+        // the host field, so different hosts never share a display name.
+        var currentFormat = ""
+        var currentQuality = Qualities.Unknown.value
+        var currentQualityTag = ""
+        Regex(
+            """"?format"?\s*:\s*"([^"]+)"|"?quality"?\s*:\s*"([^"]+)"|""" +
+                """"?host"?\s*:\s*"([^"]+)"\s*,\s*"?url"?\s*:\s*"(https?://[^"]+)""""
+        ).findAll(unescaped).forEach { match ->
+            val format = match.groupValues[1]
+            val qualityText = match.groupValues[2]
+            val host = match.groupValues[3]
+            val url = match.groupValues[4]
+            when {
+                format.isNotEmpty() -> currentFormat = format
+                qualityText.isNotEmpty() -> {
+                    val q = qualityText.trim()
+                    currentQualityTag =
+                        if (q.contains("10bit", true)) " 10bit" else ""
+                    currentQuality = when {
+                        q.equals("4k", true) -> 2160
+                        else -> Regex("""(\d{3,4})p""", RegexOption.IGNORE_CASE)
+                            .find(q)?.groupValues?.get(1)?.toIntOrNull()
+                            ?: Qualities.Unknown.value
                     }
-                add(url, label, quality)
+                }
+                url.isNotEmpty() -> {
+                    if (currentFormat.contains("batch", true)) {
+                        return@forEach
+                    }
+                    val base = hostLabel(url).takeIf { it != "Server" }
+                        ?: host.substringBefore("(").trim()
+                            .replace(Regex("""\s+"""), " ")
+                            .ifBlank { "Server" }
+                    val label = base + when {
+                        currentFormat.contains("x265", true) -> " x265"
+                        currentFormat.contains("mkv", true) -> " MKV"
+                        else -> ""
+                    } + currentQualityTag
+                    add(url, label, currentQuality)
+                }
             }
+        }
         // Any other known host URL on the page (Blogger/GoFile/PixelDrain).
         Regex("""https?://[^\s"'<>\\]+""").findAll(unescaped).forEach { match ->
             val url = match.value
             if (listOf(
                     "blogger.com/video.g", "gofile.io/d/", "pixeldrain.com/",
-                    "filedon.co/", "acefile.co/", "abyssplayer.com/",
-                    "upbolt.to/", "4meplayer.pro/",
+                    "pixeldra.in/", "filedon.co/", "acefile.co/",
+                    "abyssplayer.com/", "upbolt.to/", "4meplayer.pro/",
+                    "krakenfiles.com/", "akirabox.com/", "buzzheavier.com/",
+                    "uploadwith.me/", "mediafire.com/", "fileq.net/",
                 ).any { url.contains(it) }
             ) {
                 add(url, hostLabel(url))
@@ -519,7 +606,7 @@ class OploverzProvider : MainAPI() {
             fun priority(url: String): Int = when {
                 url.contains("filedon.co") -> 0
                 url.contains("abyssplayer.com") -> 1
-                url.contains("blogger.com") || url.contains("pixeldrain.com") -> 2
+                url.contains("blogger.com") || url.contains("pixeldra") -> 2
                 url.contains("gofile.io") -> 3
                 else -> 4
             }
@@ -600,15 +687,17 @@ class OploverzProvider : MainAPI() {
                     emitGoFile(url, state, callback) ||
                         loadExtractorSafe(url, pageUrl, mirror, state, subtitleCallback, callback)
 
-                Regex("""pixeldrain\.com/(?:u|api/file)/([A-Za-z0-9]+)""")
+                Regex("""pixeldra(?:in\.com|\.in)/(?:u|api/file)/([A-Za-z0-9]+)""")
                     .containsMatchIn(url) -> {
-                    val id = Regex("""pixeldrain\.com/(?:u|api/file)/([A-Za-z0-9]+)""")
-                        .find(url)!!.groupValues[1]
+                    val match = Regex(
+                        """(pixeldra(?:in\.com|\.in))/(?:u|api/file)/([A-Za-z0-9]+)"""
+                    ).find(url)!!
                     emitValidated(
                         newExtractorLink(
                             source = name,
                             name = displayName("PixelDrain", mirror.quality),
-                            url = "https://pixeldrain.com/api/file/$id?download",
+                            url = "https://${match.groupValues[1]}" +
+                                "/api/file/${match.groupValues[2]}?download",
                             type = ExtractorLinkType.VIDEO,
                         ) {
                             quality = mirror.quality
@@ -616,6 +705,24 @@ class OploverzProvider : MainAPI() {
                         },
                         state, callback,
                     )
+                }
+
+                url.contains("acefile.co") -> {
+                    // Built-in extractor wants /player/<id>, not /f/<id>
+                    // (Samehadaku/Anisail pattern); fall back to original.
+                    val id = Regex("""acefile\.co/(?:f|file|player)/(\w+)""")
+                        .find(url)?.groupValues?.get(1)
+                    val targets = listOfNotNull(
+                        id?.let { "https://acefile.co/player/$it" }, url,
+                    ).distinct()
+                    var any = false
+                    for (target in targets) {
+                        any = loadExtractorSafe(
+                            target, pageUrl, mirror, state, subtitleCallback, callback,
+                        ) || any
+                        if (any) break
+                    }
+                    any
                 }
 
                 else -> loadExtractorSafe(
@@ -792,7 +899,7 @@ class OploverzProvider : MainAPI() {
                 "18", "34", "43" -> Qualities.P360.value
                 else -> mirror.quality
             }
-            val emitted = state.tryEmit(
+            val emitted = emitValidated(
                 newExtractorLink(
                     source = name,
                     name = displayName("Blogger", itagQuality),
@@ -803,7 +910,7 @@ class OploverzProvider : MainAPI() {
                     quality = itagQuality
                     headers = mapOf("User-Agent" to ua)
                 },
-                callback,
+                state, callback,
             )
             any = emitted || any
         }
