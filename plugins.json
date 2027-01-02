@@ -90,10 +90,10 @@
     },
     {
         "iconUrl": "https://otakudesu.host/favicon.ico",
-        "fileHash": "sha256-f061a8fa74aa85cf01023dddc8a9b0d5298a797aa81885d58f6c5329cd962a4f",
+        "fileHash": "sha256-704804044d2c526ff64055c95a7f22941b83e628c6b99d0b96cbb27f6e1b408f",
         "apiVersion": 1,
         "repositoryUrl": "https://github.com/Zader666/hinoesean-akses",
-        "fileSize": 32816,
+        "fileSize": 42466,
         "status": 1,
         "language": "id",
         "authors": [
@@ -104,7 +104,7 @@
             "AnimeMovie",
             "OVA"
         ],
-        "version": 2,
+        "version": 3,
         "internalName": "Otakudesu",
         "description": "Otakudesu - Anime Sub Indo",
         "url": "https://raw.githubusercontent.com/Zader666/hinoesean-akses/builds/Otakudesu.cs3",
