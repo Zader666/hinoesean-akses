@@ -163,38 +163,101 @@ class AnoboyProvider : MainAPI() {
 
     override suspend fun load(url: String): LoadResponse? {
         var doc = fetch(url)
-        // Episode URL (from latest-episode cards): jump to the series page
-        // via the breadcrumb /anime/<slug>/ link when present.
+        var seriesUrl = url
+        // Episode URL (from latest-episode cards): the first /anime/ link on
+        // the page is a nav link (One Piece), so derive the series slug from
+        // the episode slug, else use the "Semua Episode" (.abep-all) link.
         if (!url.contains("/anime/")) {
-            val seriesUrl = doc.select("a[href*=/anime/]").firstOrNull()
-                ?.attr("href")?.let { resolveUrl(it) }
-                ?.takeIf { it.contains("/anime/") && it.trimEnd('/').substringAfterLast('/') != "anime" }
-            if (seriesUrl != null) doc = fetch(seriesUrl)
+            val slug = url.trimEnd('/').substringAfterLast('/')
+            val base = slug
+                .replace(Regex("(?i)-episode-\\d+.*$"), "")
+                .replace(Regex("(?i)-part-\\d+.*$"), "")
+                .replace(Regex("(?i)-subtitle-indonesia$"), "")
+            val candidates = listOf("$mainUrl/anime/$base/") +
+                doc.select("a.abep-all[href]").map { resolveUrl(it.attr("href")) }
+            for (candidate in candidates.distinct()) {
+                if (!candidate.contains("/anime/")) continue
+                try {
+                    val candidateDoc = fetch(candidate)
+                    if (candidateDoc.select(".abseries-grid").isNotEmpty()) {
+                        doc = candidateDoc
+                        seriesUrl = candidate
+                        break
+                    }
+                } catch (e: Exception) {
+                    if (e is CancellationException) throw e
+                }
+            }
         }
         val rawTitle = doc.select("h1").firstOrNull()?.text()?.trim().orEmpty()
         if (rawTitle.isEmpty()) return null
         val title = cleanTitle(rawTitle)
-        val poster: String? =
+        var poster: String? =
             doc.select("meta[property=og:image]").firstOrNull()?.attr("content")
                 ?.takeIf { it.startsWith("http") }
+                ?: doc.select(".abseries-information img[src], .abep-information img[src]")
+                    .firstOrNull()?.attr("src")?.takeIf { it.startsWith("http") }
         val info = doc.select(".abseries-information, .abep-information").firstOrNull()
         val plot: String? = info?.select("p")
-            ?.map { it.text().trim() }?.filter { it.length > 40 }
+            ?.map { it.text().trim() }
+            ?.filter { it.length > 40 && !it.startsWith(title) }
             ?.take(3)?.joinToString("\n\n")?.takeIf { it.isNotBlank() }
+            ?: doc.select("meta[name=description]").firstOrNull()?.attr("content")
+                ?.takeIf { it.isNotBlank() }
         val tags: List<String> = doc.select("a[href*=/genres/]")
             .map { it.text().trim() }.filter { it.isNotEmpty() }.distinct().take(12)
 
-        val episodes = doc.select(".abseries-grid a.abch-card[href]").mapNotNull { anchor ->
-            val epUrl = resolveUrl(anchor.attr("href"))
-            if (!epUrl.startsWith(mainUrl)) return@mapNotNull null
-            val num = Regex("(?i)episode[- ]0*(\\d+)")
-                .find(anchor.attr("title") + " " + epUrl)
-                ?.groupValues?.get(1)?.toIntOrNull() ?: return@mapNotNull null
-            num to epUrl
-        }.distinctBy { it.first }.sortedBy { it.first }
+        fun episodesIn(pageDoc: Document): List<Triple<Int, String, String>> =
+            pageDoc.select(".abseries-grid a.abch-card[href]").mapNotNull { anchor ->
+                val epUrl = resolveUrl(anchor.attr("href"))
+                if (!epUrl.startsWith(mainUrl)) return@mapNotNull null
+                val label = anchor.attr("title").ifBlank { anchor.text() }
+                val num = Regex("(?i)episode[- ]0*(\\d+)")
+                    .find(label + " " + epUrl)
+                    ?.groupValues?.get(1)?.toIntOrNull() ?: 1
+                val part = Regex("(?i)part[- ]0*(\\d+)").find(label + " " + epUrl)
+                    ?.groupValues?.get(1)?.toIntOrNull()
+                val epName = if (part != null) "Part $part" else "Episode $num"
+                Triple(num, epUrl, epName)
+            }
+        var episodes = episodesIn(doc)
+        // Long series paginate episodes via ?episode_page=N (One Piece).
+        if (doc.select("a[href*=episode_page=]").isNotEmpty() && seriesUrl.contains("/anime/")) {
+            val extra = supervisorScope {
+                (2..30).map { pageNum ->
+                    async {
+                        try {
+                            episodesIn(fetch("$seriesUrl?episode_page=$pageNum"))
+                        } catch (e: Exception) {
+                            if (e is CancellationException) throw e
+                            emptyList()
+                        }
+                    }
+                }.awaitAll().flatten()
+            }
+            episodes = episodes + extra
+        }
+        episodes = episodes.distinctBy { it.second }
+            .sortedWith(compareBy({ it.first }, { it.third }))
 
-        val isMovie = title.contains("Movie", true) || episodes.isEmpty()
-        return if (isMovie || episodes.size == 1) {
+        if (poster == null && episodes.isNotEmpty()) {
+            poster = try {
+                fetch(episodes.first().second)
+                    .select("meta[property=og:image]").firstOrNull()?.attr("content")
+                    ?.takeIf { it.startsWith("http") }
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                null
+            }
+        }
+
+        val statusText = info?.text().orEmpty()
+        val isMovie = title.contains("Movie", true) ||
+            (episodes.size <= 1 && statusText.contains("Durasi") &&
+                !statusText.contains("Ongoing", true) &&
+                episodes.firstOrNull()?.third == "Episode 1" &&
+                !seriesUrl.contains("/anime/"))
+        return if (isMovie && episodes.size <= 1) {
             val data = episodes.firstOrNull()?.second ?: url
             newMovieLoadResponse(title, url, TvType.AnimeMovie, data) {
                 posterUrl = poster
@@ -204,10 +267,10 @@ class AnoboyProvider : MainAPI() {
         } else {
             newTvSeriesLoadResponse(
                 title, url, TvType.Anime,
-                episodes.map { (num, epUrl) ->
+                episodes.map { (num, epUrl, epName) ->
                     newEpisode(epUrl) {
                         episode = num
-                        name = "Episode $num"
+                        name = epName
                     }
                 },
             ) {
@@ -246,7 +309,10 @@ class AnoboyProvider : MainAPI() {
                 } ?: continue
             addJob(resolveUrl(src), "Streaming", Qualities.Unknown.value)
         }
-        // Download hosts per quality row.
+        // Download block (.abep-downloads) + hosts per quality row.
+        for (anchor in doc.select(".abep-downloads a[href], .abep-download a[href]")) {
+            addJob(resolveUrl(anchor.attr("href")), "Download", Qualities.Unknown.value)
+        }
         for (row in doc.select(".abep-download-row")) {
             val qualityText = row.select("strong").firstOrNull()?.text().orEmpty()
             val quality = getQualityFromName(qualityText)
@@ -260,6 +326,14 @@ class AnoboyProvider : MainAPI() {
             }
         }
         if (jobs.isEmpty()) return false
+        jobs.sortBy { job ->
+            when {
+                job.href.contains("pixeldrain.com") -> 0
+                job.href.contains("gofile.io") -> 1
+                job.href.contains("blogger.com") -> 3
+                else -> 2
+            }
+        }
 
         val seen = mutableSetOf<String>()
         val lock = Any()
