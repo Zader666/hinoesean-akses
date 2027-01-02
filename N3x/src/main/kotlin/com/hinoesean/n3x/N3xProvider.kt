@@ -149,34 +149,26 @@ class N3xProvider : MainAPI() {
         val episodeCount = post.latest_episode
             ?.let { Regex("""\d+""").find(it)?.value?.toIntOrNull() }
 
-        return when (post.type) {
-            "anime" -> newTvSeriesLoadResponse(title, url, TvType.Anime) {
-                posterUrl = poster
-                backgroundPosterUrl = backdrop
-                plot = post.description
-                year = post.release_year
-                this.tags = tags
-                val count = episodeCount ?: 1
-                episodes = (1..count).map { ep ->
-                    newEpisode("$id#ep=$ep") {
-                        episode = ep
-                        name = "Episode $ep"
-                    }
-                }
+        val episodeList = (1..(episodeCount ?: 1)).map { ep ->
+            newEpisode("$id#ep=$ep") {
+                episode = ep
+                name = "Episode $ep"
             }
-            "series" -> newTvSeriesLoadResponse(title, url, TvType.TvSeries) {
+        }
+        return when (post.type) {
+            "anime" -> newTvSeriesLoadResponse(title, url, TvType.Anime, episodeList) {
                 posterUrl = poster
                 backgroundPosterUrl = backdrop
                 plot = post.description
                 year = post.release_year
                 this.tags = tags
-                val count = episodeCount ?: 1
-                episodes = (1..count).map { ep ->
-                    newEpisode("$id#ep=$ep") {
-                        episode = ep
-                        name = "Episode $ep"
-                    }
-                }
+            }
+            "series" -> newTvSeriesLoadResponse(title, url, TvType.TvSeries, episodeList) {
+                posterUrl = poster
+                backgroundPosterUrl = backdrop
+                plot = post.description
+                year = post.release_year
+                this.tags = tags
             }
             else -> newMovieLoadResponse(title, url, TvType.Movie, id) {
                 posterUrl = poster
