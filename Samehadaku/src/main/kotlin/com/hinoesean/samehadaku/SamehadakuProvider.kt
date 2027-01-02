@@ -19,6 +19,9 @@ import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.loadExtractor
 import com.lagradost.cloudstream3.utils.newExtractorLink
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withTimeoutOrNull
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
@@ -242,25 +245,43 @@ class SamehadakuProvider : MainAPI() {
         callback: (ExtractorLink) -> Unit,
     ): Boolean {
         val doc = fetch(data)
-        var found = false
         val seen = mutableSetOf<String>()
-
-        // Player servers: data-embed holds the iframe HTML (sametv etc.).
+        val embeds = mutableListOf<Pair<String, String>>()
         for (server in doc.select("div.east_player_option[data-embed]")) {
-            val embedHtml = server.attr("data-embed")
-            val src = Regex("""src="([^"]+)"""").find(embedHtml)
+            val src = Regex("""src="([^"]+)"""").find(server.attr("data-embed"))
                 ?.groupValues?.get(1)?.let { resolveUrl(it) } ?: continue
             if (src.isBlank() || !seen.add(src)) continue
             val label = server.select("span").firstOrNull()?.text()?.trim().orEmpty()
-            found = emitEmbed(src, data, label, subtitleCallback, callback) || found
+            embeds.add(src to label)
         }
         for (iframe in doc.select("iframe[src]")) {
             val src = resolveUrl(iframe.attr("src"))
             if (src.isBlank() || src.startsWith(mainUrl) || !seen.add(src)) continue
-            found = emitEmbed(src, data, "", subtitleCallback, callback) || found
+            embeds.add(src to "")
         }
 
-        // Download links per resolution (PixelDrain direct, others extractor).
+        // Phase 1: streaming servers only, in parallel. Download links
+        // (1080p MKV/x265) must not compete: the player picks the
+        // highest quality and bounces on MKV/HEVC (Oploverz lesson).
+        val streamLinks = coroutineScope {
+            embeds.map { (src, label) ->
+                async {
+                    withTimeoutOrNull(12_000) {
+                        runCatching { collectEmbed(src, data, label, subtitleCallback) }
+                            .getOrDefault(emptyList())
+                    } ?: emptyList()
+                }
+            }.flatMap { it.await() }
+        }
+        val healthy = sortHealthy(streamLinks)
+        if (healthy.isNotEmpty()) {
+            healthy.forEach(callback)
+            return true
+        }
+
+        // Phase 2: downloads only when no stream is valid.
+        // MP4 before MKV; MKV is last-resort fallback.
+        val downloads = mutableListOf<Triple<String, String, Int>>() // url, host, quality
         for (anchor in doc.select("a[href]")) {
             val href = resolveUrl(anchor.attr("href"))
             if (!href.startsWith("http") || href.startsWith(mainUrl)) continue
@@ -271,8 +292,6 @@ class SamehadakuProvider : MainAPI() {
             if (captchaHosts.any { href.contains(it, true) }) continue
             if (href.contains(".rar", true)) continue
             if (!seen.add(href)) continue
-            // Resolution label sits on the enclosing <li> row
-            // (anchor > span > div.download-eps-links > li "720p ...").
             val context = anchor.parents().firstOrNull { it.tagName() == "li" }
                 ?.text().orEmpty() + " " + anchor.attr("href")
             val quality = Regex("(360|480|720|1080)p").find(context)
@@ -283,87 +302,134 @@ class SamehadakuProvider : MainAPI() {
                     target = "https://acefile" + ".co/player/${it.groupValues[1]}"
                 }
             }
-            found = emitLink(target, data, quality, subtitleCallback, callback) || found
+            downloads.add(Triple(target, host, quality))
         }
-        return found
+        val collected = coroutineScope {
+            downloads.map { (url, _, quality) ->
+                async {
+                    withTimeoutOrNull(12_000) {
+                        runCatching { collectLink(url, data, quality, subtitleCallback) }
+                            .getOrDefault(emptyList())
+                    } ?: emptyList()
+                }
+            }.flatMap { it.await() }
+        }
+        val sorted = sortHealthy(collected)
+        // If any MP4/HLS exists, drop MKV entirely so it cannot win.
+        val nonMkv = sorted.filterNot { it.url.contains(".mkv", true) }
+        val finalLinks = nonMkv.ifEmpty { sorted }
+        finalLinks.forEach(callback)
+        return finalLinks.isNotEmpty()
     }
 
-    private suspend fun emitEmbed(
+    /** HLS/MP4 first, MKV last; dedupe by URL. */
+    private fun sortHealthy(links: List<ExtractorLink>): List<ExtractorLink> =
+        links.distinctBy { it.url }.sortedWith(
+            compareBy<ExtractorLink> {
+                when {
+                    it.url.contains(".mkv", true) -> 2
+                    it.type == ExtractorLinkType.M3U8 -> 0
+                    else -> 1
+                }
+            }.thenByDescending { it.quality }
+        )
+
+    private suspend fun collectEmbed(
         src: String,
         referer: String,
         label: String,
         subtitleCallback: (SubtitleFile) -> Unit,
-        callback: (ExtractorLink) -> Unit,
-    ): Boolean {
-        if (captchaHosts.any { src.contains(it, true) }) return false
-        // sametv embed page carries a sources JSON with HLS/MP4 URLs.
+    ): List<ExtractorLink> {
+        if (captchaHosts.any { src.contains(it, true) }) return emptyList()
         if (src.contains("sametv")) {
             val html = runCatching {
                 app.get(src, headers = mapOf("User-Agent" to ua, "Referer" to referer)).text
             }.getOrNull()
             if (html != null) {
-                var emitted = false
                 val origin = Regex("""^(https?://[^/]+)""").find(src)
                     ?.groupValues?.get(1).orEmpty()
-                // Embed lists the adaptive master plus per-resolution
-                // variant masters and MP4s; emit only the top master
-                // (…/cmaf/master.m3u8) instead of 7 duplicate links.
                 val all = Regex("""\\?/api\\?/v1\\?/media\\?/[^"\\]+(?:master\.m3u8|file\.mp4)""")
                     .findAll(html.replace("\\/", "/"))
                     .map { origin + it.value }.distinct().toList()
                 val urls = all.filter { it.endsWith("/cmaf/master.m3u8") }
                     .ifEmpty { all.filter { it.contains("master.m3u8") }.take(1) }
-                    .ifEmpty { all.take(1) }
+                val out = mutableListOf<ExtractorLink>()
                 for (streamUrl in urls) {
-                    callback(
+                    // sametv CDN only accepts the samehadaku page as
+                    // Referer; the embed URL itself gets 403 (verified),
+                    // which made the player bounce to MKV downloads.
+                    val ok = runCatching {
+                        val text = app.get(
+                            streamUrl,
+                            headers = mapOf(
+                                "User-Agent" to ua, "Referer" to referer,
+                                "Accept" to "*/*",
+                            ),
+                        ).text
+                        text.contains("#EXTM3U")
+                    }.getOrDefault(false)
+                    if (!ok) continue
+                    out.add(
                         newExtractorLink(
                             source = name,
                             name = if (label.isBlank()) "$name HLS" else "$name $label",
                             url = streamUrl,
-                            type = if (streamUrl.contains(".m3u8")) {
-                                ExtractorLinkType.M3U8
-                            } else {
-                                ExtractorLinkType.VIDEO
-                            },
+                            type = ExtractorLinkType.M3U8,
                         ) {
-                            this.referer = src
-                            headers = mapOf("User-Agent" to ua)
+                            this.referer = referer
+                            this.quality = Qualities.P1080.value
+                            // CDN 403s without Accept: */* (verified).
+                            headers = mapOf("User-Agent" to ua, "Accept" to "*/*")
                         }
                     )
-                    emitted = true
                 }
-                if (emitted) return true
+                if (out.isNotEmpty()) return out
             }
         }
-        return emitLink(src, referer, Qualities.Unknown.value, subtitleCallback, callback)
+        return collectLink(src, referer, Qualities.Unknown.value, subtitleCallback)
     }
 
-    private suspend fun emitLink(
+    private suspend fun collectLink(
         url: String,
         referer: String,
         quality: Int,
         subtitleCallback: (SubtitleFile) -> Unit,
-        callback: (ExtractorLink) -> Unit,
-    ): Boolean {
-        if (captchaHosts.any { url.contains(it, true) }) return false
+    ): List<ExtractorLink> {
+        if (captchaHosts.any { url.contains(it, true) }) return emptyList()
         Regex("pixeldrain" + "\\.com/(?:u|api/file)/([A-Za-z0-9]+)").find(url)?.let { match ->
-            callback(
+            val id = match.groupValues[1]
+            // Validate alive + learn real container from info API;
+            // dead files must not be emitted.
+            val info = runCatching {
+                app.get(
+                    "https://pixeldrain" + ".com/api/file/$id/info",
+                    headers = mapOf("User-Agent" to ua),
+                ).text
+            }.getOrNull() ?: return emptyList()
+            if (!info.contains("\"success\":true")) return emptyList()
+            val fileName = Regex("\"name\"\\s*:\\s*\"([^\"]+)\"").find(info)
+                ?.groupValues?.get(1).orEmpty()
+            val isMkv = fileName.endsWith(".mkv", true)
+            val q = Regex("(360|480|720|1080)p").find(fileName)
+                ?.groupValues?.get(1)?.toIntOrNull() ?: quality
+            return listOf(
                 newExtractorLink(
                     source = name,
-                    name = "PixelDrain",
-                    url = "https://pixeldrain" + ".com/api/file/${match.groupValues[1]}?download",
+                    name = if (isMkv) "PixelDrain MKV" else "PixelDrain",
+                    // Keep .mkv marker in URL so sorting/filtering works.
+                    url = "https://pixeldrain" + ".com/api/file/$id?download" +
+                        if (isMkv) "&file=.mkv" else "",
                     type = ExtractorLinkType.VIDEO,
                 ) {
-                    this.quality = quality
+                    this.quality = q
                     headers = mapOf("User-Agent" to ua)
                 }
             )
-            return true
         }
         if (url.contains(".mp4", true) || url.contains(".mkv", true) ||
             url.contains(".m3u8", true)
         ) {
-            callback(
+            return listOf(
                 newExtractorLink(
                     source = name,
                     name = name,
@@ -379,24 +445,20 @@ class SamehadakuProvider : MainAPI() {
                     headers = mapOf("User-Agent" to ua)
                 }
             )
-            return true
         }
         val collected = mutableListOf<ExtractorLink>()
         loadExtractor(url, referer, subtitleCallback) { link -> collected.add(link) }
-        for (link in collected) {
-            callback(
-                newExtractorLink(link.source, link.name, link.url, link.type) {
-                    this.referer = link.referer
-                    this.quality = if (quality != Qualities.Unknown.value) {
-                        quality
-                    } else {
-                        link.quality
-                    }
-                    this.headers = link.headers
-                    this.extractorData = link.extractorData
+        return collected.map { link ->
+            newExtractorLink(link.source, link.name, link.url, link.type) {
+                this.referer = link.referer
+                this.quality = if (quality != Qualities.Unknown.value) {
+                    quality
+                } else {
+                    link.quality
                 }
-            )
+                this.headers = link.headers
+                this.extractorData = link.extractorData
+            }
         }
-        return collected.isNotEmpty()
     }
 }
