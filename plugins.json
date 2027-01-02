@@ -22,6 +22,27 @@
         "name": "Alqanime"
     },
     {
+        "iconUrl": "https://ashamefansub.github.io/img/favicon.ico",
+        "fileHash": "sha256-14addfeedd4c272bbe20d1b97dc470fa878a5d0a3bcac757b3c66d766b5d402e",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/Zader666/hinoesean-akses",
+        "fileSize": 19590,
+        "status": 1,
+        "language": "id",
+        "authors": [
+            "HinoeSean"
+        ],
+        "tvTypes": [
+            "TvSeries",
+            "Movie"
+        ],
+        "version": 1,
+        "internalName": "Ashame",
+        "description": "Ashame Fansub - Drama & Movie Jepang Sub Indo",
+        "url": "https://raw.githubusercontent.com/Zader666/hinoesean-akses/builds/Ashame.cs3",
+        "name": "Ashame"
+    },
+    {
         "iconUrl": "https://tv14.lk21official.cc/favicon.ico",
         "fileHash": "sha256-4e51f5acef8494e525ac7d430bb31952a5e282ba7155018292b7a056617ac93a",
         "apiVersion": 1,
