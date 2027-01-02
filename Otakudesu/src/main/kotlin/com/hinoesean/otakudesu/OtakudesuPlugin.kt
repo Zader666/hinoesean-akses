@@ -7,5 +7,11 @@ import com.lagradost.cloudstream3.plugins.Plugin
 class OtakudesuPlugin : Plugin() {
     override fun load() {
         registerMainAPI(OtakudesuProvider())
+        registerExtractorAPI(DesuMoedesu())
+        registerExtractorAPI(DesuBetaPlayer())
+        registerExtractorAPI(DesuHdPlayer())
+        registerExtractorAPI(DesustreamInfoPlayer())
+        registerExtractorAPI(UpdesuPlayer())
+        registerExtractorAPI(OdvidhidePlayer())
     }
 }
