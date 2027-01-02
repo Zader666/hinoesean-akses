@@ -32,8 +32,10 @@ import org.json.JSONObject
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
+import java.net.URLDecoder
 import java.net.URLEncoder
 import java.security.MessageDigest
+import java.util.Base64
 
 /**
  * Anoboy (anoboy.be) — WordPress streaming/download anime sub Indo.
@@ -366,6 +368,30 @@ class AnoboyProvider : MainAPI() {
                 } ?: continue
             addJob(resolveUrl(src), "Streaming", Qualities.Unknown.value)
         }
+        // Alternative servers live in a select.mirror dropdown whose option
+        // values are base64-encoded iframe HTML (verified 2027-01-02 on
+        // movie pages: HD-1/HD-2/Video). v3 never read them, so movies
+        // whose main embed was challenged/dead had no fallback server.
+        for (option in doc.select("select.mirror option[value]")) {
+            val label = option.text().trim()
+            if (label.isBlank() || label.contains("Select", true)) continue
+            var decoded = option.attr("value").trim()
+            repeat(2) {
+                if (decoded.contains("http")) return@repeat
+                decoded = try {
+                    decodeBase64Loose(decoded)
+                } catch (e: Exception) {
+                    return@repeat
+                }
+            }
+            val urls = Regex("""https?://[^\s"'<>\\]+""")
+                .findAll(decoded.replace("&amp;", "&"))
+                .map { it.value.trimEnd('"', '\'', ')') }
+                .distinct().toList()
+            for (mirrorUrl in urls) {
+                addJob(resolveUrl(mirrorUrl), label, Qualities.Unknown.value)
+            }
+        }
         // Download block (.abep-downloads) + hosts per quality row.
         for (anchor in doc.select(".abep-downloads a[href], .abep-download a[href]")) {
             addJob(resolveUrl(anchor.attr("href")), "Download", Qualities.Unknown.value)
@@ -387,8 +413,13 @@ class AnoboyProvider : MainAPI() {
             when {
                 job.href.contains("pixeldrain.com") -> 0
                 job.href.contains("gofile.io") -> 1
+                job.href.contains("abyssplayer.com") ||
+                    job.href.contains("hydrax") -> 2
                 job.href.contains("blogger.com") -> 3
-                else -> 2
+                // Challenged/JS-driven embeds last; they are skipped
+                // cleanly when they refuse, never bypassed.
+                job.href.contains("upbolt") || job.href.contains("filedon") -> 5
+                else -> 4
             }
         }
 
@@ -694,6 +725,16 @@ class AnoboyProvider : MainAPI() {
             goFileTokenAt = System.currentTimeMillis()
         }
         return token
+    }
+
+    private fun decodeBase64Loose(raw: String): String {
+        val cleaned = try {
+            URLDecoder.decode(raw.trim(), "UTF-8")
+        } catch (e: Exception) {
+            raw.trim()
+        }.replace('-', '+').replace('_', '/')
+        val padded = cleaned + "=".repeat((4 - cleaned.length % 4) % 4)
+        return String(Base64.getDecoder().decode(padded), Charsets.UTF_8)
     }
 
     private fun sha256Hex(input: String): String =
