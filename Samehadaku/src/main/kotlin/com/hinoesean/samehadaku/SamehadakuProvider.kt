@@ -27,10 +27,16 @@ import java.net.URLEncoder
 /**
  * Samehadaku (samehadaku.casa) - anime sub Indo, WordPress.
  * Home: Latest Episode (div.post-show li, series link /anime/<slug>/),
- * Top 10 minggu ini (div.topten-animesu a.series), Anime Terbaru and
- * Anime Movie listing pages (same post-show cards).
- * Search: ?s= article.animposx cards; only /anime/ series kept.
- * Detail: og: meta, genre links, episode anchors to episode posts.
+ * Top 10 minggu ini (div.topten-animesu a.series), Anime Terbaru
+ * (post-show cards). /anime-movie/ itself renders the home widgets
+ * (Latest Episode, not movies), so Anime Movie uses the site's own
+ * Daftar Anime filter (?type=Movie&order=update, animposx cards).
+ * Search: ?s= floods page 1 with episode posts (e.g. "naruto" has no
+ * /anime/ card at all), so search uses Daftar Anime ?title= filter,
+ * falling back to ?s= cards when that returns nothing.
+ * Detail: og: meta, main-card genre links, episode list rows whose
+ * number anchor links the episode post (covers Movie/Special posts
+ * without "-episode-N" in the slug).
  * Episode page: player servers in div.east_player_option[data-embed]
  * (sametv.online embed whose page carries a sources JSON with HLS
  * master.m3u8), plus download host links per resolution.
@@ -48,7 +54,7 @@ class SamehadakuProvider : MainAPI() {
     override val mainPage = mainPageOf(
         "home" to "Beranda",
         "$mainUrl/anime-terbaru/page/" to "Anime Terbaru",
-        "$mainUrl/anime-movie/page/" to "Anime Movie",
+        "movie" to "Anime Movie",
     )
 
     private val ua =
@@ -90,7 +96,30 @@ class SamehadakuProvider : MainAPI() {
             }
         }.distinctBy { it.url }
 
+    private fun animposxCards(doc: Document, type: TvType): List<SearchResponse> =
+        doc.select("article.animposx, div.animposx").mapNotNull { card ->
+            val anchor = card.select("a[href]").firstOrNull() ?: return@mapNotNull null
+            val href = resolveUrl(anchor.attr("href"))
+            if (!href.contains("/anime/")) return@mapNotNull null
+            val title = anchor.attr("title").trim()
+                .ifBlank { card.select("h2").firstOrNull()?.text()?.trim().orEmpty() }
+            if (title.length < 2) return@mapNotNull null
+            newAnimeSearchResponse(title, href, type) {
+                posterUrl = posterOf(card)
+            }
+        }.distinctBy { it.url }
+
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
+        if (request.data == "movie") {
+            val path = if (page > 1) "page/$page/" else ""
+            val doc = fetch("$mainUrl/daftar-anime-2/${path}?type=Movie&order=update")
+            val cards = animposxCards(doc, TvType.AnimeMovie)
+            return newHomePageResponse(
+                if (cards.isEmpty()) emptyList()
+                else listOf(HomePageList(request.name, cards)),
+                hasNext = cards.isNotEmpty(),
+            )
+        }
         if (request.data == "home") {
             if (page > 1) {
                 val doc = fetch("$mainUrl/anime-terbaru/page/$page/")
@@ -129,18 +158,12 @@ class SamehadakuProvider : MainAPI() {
     override suspend fun search(query: String): List<SearchResponse> {
         val q = query.trim()
         if (q.isEmpty()) return emptyList()
-        val doc = fetch("$mainUrl/?s=${URLEncoder.encode(q, "UTF-8")}")
-        return doc.select("article.animposx, div.animposx").mapNotNull { card ->
-            val anchor = card.select("a[href]").firstOrNull() ?: return@mapNotNull null
-            val href = resolveUrl(anchor.attr("href"))
-            if (!href.contains("/anime/")) return@mapNotNull null
-            val title = anchor.attr("title").trim()
-                .ifBlank { card.select("h2").firstOrNull()?.text()?.trim().orEmpty() }
-            if (title.length < 2) return@mapNotNull null
-            newAnimeSearchResponse(title, href, TvType.Anime) {
-                posterUrl = posterOf(card)
-            }
-        }.distinctBy { it.url }
+        val encoded = URLEncoder.encode(q, "UTF-8")
+        val catalog = animposxCards(
+            fetch("$mainUrl/daftar-anime-2/?title=$encoded"), TvType.Anime,
+        )
+        if (catalog.isNotEmpty()) return catalog
+        return animposxCards(fetch("$mainUrl/?s=$encoded"), TvType.Anime)
     }
 
     override suspend fun quickSearch(query: String): List<SearchResponse> = search(query)
@@ -156,23 +179,48 @@ class SamehadakuProvider : MainAPI() {
             ?.attr("content")?.takeIf { it.startsWith("http") }
         val plot = doc.select("meta[property=og:description]").firstOrNull()
             ?.attr("content")?.trim()?.takeIf { it.isNotBlank() }
+        // Recommendation/sidebar cards also carry /genre/ links; only the
+        // main info card's genres belong to this title.
         val tags = doc.select("a[href*=/genre/]")
+            .filter { anchor ->
+                anchor.parents().none {
+                    it.hasClass("stooltip") || it.hasClass("widgetseries")
+                }
+            }
             .map { it.text().trim() }.filter { it.isNotEmpty() }.distinct()
 
-        val episodes = doc.select("a[href]").mapNotNull { anchor ->
+        // Episode list rows: a bare-number anchor linking the episode
+        // post. This also covers Movie/Special posts whose slug has no
+        // "-episode-N" (e.g. chainsaw-man-reze-hen-movie).
+        var episodes = doc.select("a[href]").mapNotNull { anchor ->
+            val epNum = anchor.text().trim().toIntOrNull() ?: return@mapNotNull null
             val href = resolveUrl(anchor.attr("href"))
             if (!href.startsWith(mainUrl) || href.contains("/anime/") ||
                 href.contains("/batch/")
             ) return@mapNotNull null
-            val epNum = Regex("(?i)-episode-0*(\\d+)").find(href)
-                ?.groupValues?.get(1)?.toIntOrNull() ?: return@mapNotNull null
             newEpisode(href) {
                 episode = epNum
                 name = "Episode $epNum"
             }
         }.distinctBy { it.data }.sortedBy { it.episode ?: 0 }
+        if (episodes.isEmpty()) {
+            episodes = doc.select("a[href]").mapNotNull { anchor ->
+                val href = resolveUrl(anchor.attr("href"))
+                if (!href.startsWith(mainUrl) || href.contains("/anime/") ||
+                    href.contains("/batch/")
+                ) return@mapNotNull null
+                val epNum = Regex("(?i)-episode-0*(\\d+)").find(href)
+                    ?.groupValues?.get(1)?.toIntOrNull() ?: return@mapNotNull null
+                newEpisode(href) {
+                    episode = epNum
+                    name = "Episode $epNum"
+                }
+            }.distinctBy { it.data }.sortedBy { it.episode ?: 0 }
+        }
 
-        val type = if (title.contains("Movie", true) && episodes.size <= 1) {
+        val type = if (Regex("(?i)\\bType\\s+Movie\\b").containsMatchIn(doc.text()) ||
+            (title.contains("Movie", true) && episodes.size <= 1)
+        ) {
             TvType.AnimeMovie
         } else {
             TvType.Anime
@@ -223,8 +271,10 @@ class SamehadakuProvider : MainAPI() {
             if (captchaHosts.any { href.contains(it, true) }) continue
             if (href.contains(".rar", true)) continue
             if (!seen.add(href)) continue
-            val context = anchor.parent()?.parent()?.text().orEmpty() +
-                " " + anchor.attr("href")
+            // Resolution label sits on the enclosing <li> row
+            // (anchor > span > div.download-eps-links > li "720p ...").
+            val context = anchor.parents().firstOrNull { it.tagName() == "li" }
+                ?.text().orEmpty() + " " + anchor.attr("href")
             val quality = Regex("(360|480|720|1080)p").find(context)
                 ?.groupValues?.get(1)?.toIntOrNull() ?: Qualities.Unknown.value
             var target = href
@@ -255,9 +305,15 @@ class SamehadakuProvider : MainAPI() {
                 var emitted = false
                 val origin = Regex("""^(https?://[^/]+)""").find(src)
                     ?.groupValues?.get(1).orEmpty()
-                val urls = Regex("""\\?/api\\?/v1\\?/media\\?/[^"\\]+(?:master\.m3u8|file\.mp4)""")
+                // Embed lists the adaptive master plus per-resolution
+                // variant masters and MP4s; emit only the top master
+                // (…/cmaf/master.m3u8) instead of 7 duplicate links.
+                val all = Regex("""\\?/api\\?/v1\\?/media\\?/[^"\\]+(?:master\.m3u8|file\.mp4)""")
                     .findAll(html.replace("\\/", "/"))
                     .map { origin + it.value }.distinct().toList()
+                val urls = all.filter { it.endsWith("/cmaf/master.m3u8") }
+                    .ifEmpty { all.filter { it.contains("master.m3u8") }.take(1) }
+                    .ifEmpty { all.take(1) }
                 for (streamUrl in urls) {
                     callback(
                         newExtractorLink(
