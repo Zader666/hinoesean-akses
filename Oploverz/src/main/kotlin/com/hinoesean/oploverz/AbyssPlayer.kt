@@ -135,18 +135,23 @@ object AbyssPlayer {
             // Server label may already carry the quality ("hydrax 1080p");
             // append the source label only when it is not already there,
             // so the name never shows the quality twice.
-            val serverLabel = label.trim()
+            val serverLabel = label.trim().ifBlank { "Abyss" }
+            val base = if (serverLabel.contains("abyss", ignoreCase = true)) {
+                serverLabel
+            } else {
+                "Abyss $serverLabel"
+            }
             val displayName = if (
                 source.label.isBlank() ||
-                serverLabel.contains(source.label, ignoreCase = true)
+                base.contains(source.label, ignoreCase = true)
             ) {
-                "LK21 $serverLabel".trim()
+                base
             } else {
-                "LK21 $serverLabel ${source.label}".trim()
+                "$base ${source.label}".trim()
             }
             emit(
                 newExtractorLink(
-                    "LK21",
+                    "Oploverz",
                     displayName,
                     localUrl,
                     ExtractorLinkType.VIDEO,
