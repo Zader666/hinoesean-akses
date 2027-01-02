@@ -65,5 +65,27 @@
         "description": "MovieBox - Film, Series, Anime, dan Drama Asia (filter dewasa/Midnight)",
         "url": "https://raw.githubusercontent.com/Zader666/hinoesean-akses/builds/MovieBox.cs3",
         "name": "MovieBox"
+    },
+    {
+        "iconUrl": "https://rebahinxxi3.website/favicon.ico",
+        "fileHash": "sha256-be77945fe770d52090c34d13eb8ffd9e83f7c91985dd7f9e121cdfdae2542b9d",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/Zader666/hinoesean-akses",
+        "fileSize": 25376,
+        "status": 1,
+        "language": "id",
+        "authors": [
+            "HinoeSean"
+        ],
+        "tvTypes": [
+            "Movie",
+            "TvSeries",
+            "AsianDrama"
+        ],
+        "version": 1,
+        "internalName": "Rebahin",
+        "description": "Rebahin - Film & Series Sub Indo",
+        "url": "https://raw.githubusercontent.com/Zader666/hinoesean-akses/builds/Rebahin.cs3",
+        "name": "Rebahin"
     }
 ]
