@@ -45,10 +45,10 @@
     },
     {
         "iconUrl": "https://anoboy.be/favicon.ico",
-        "fileHash": "sha256-fe589b5118f95baf7bbe4b38c789cda7cabc5d0123df031ac30de3c41f7a836a",
+        "fileHash": "sha256-8f84a948701d166496d17238f9640c205582e645b748b1fc1be2fbbff9e9310f",
         "apiVersion": 1,
         "repositoryUrl": "https://github.com/Zader666/hinoesean-akses",
-        "fileSize": 70385,
+        "fileSize": 71403,
         "status": 1,
         "language": "id",
         "authors": [
@@ -59,7 +59,7 @@
             "AnimeMovie",
             "OVA"
         ],
-        "version": 3,
+        "version": 4,
         "internalName": "Anoboy",
         "description": "Anoboy - Nonton Anime Sub Indo",
         "url": "https://raw.githubusercontent.com/Zader666/hinoesean-akses/builds/Anoboy.cs3",
