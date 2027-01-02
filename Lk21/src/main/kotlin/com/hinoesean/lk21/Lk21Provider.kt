@@ -21,7 +21,6 @@ import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.loadExtractor
 import com.lagradost.cloudstream3.utils.newExtractorLink
-import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
@@ -269,11 +268,9 @@ class Lk21Provider : MainAPI() {
         // same file never appears twice under two server names.
         val collected = mutableListOf<Pair<Int, ExtractorLink>>()
         for ((label, url) in players) {
-            withTimeoutOrNull(SERVER_TIMEOUT_MS) {
-                runCatching {
-                    extractPlayer(label, url, subtitleCallback) { link ->
-                        collected.add(serverRank(label) to link)
-                    }
+            runCatching {
+                extractPlayer(label, url, subtitleCallback) { link ->
+                    collected.add(serverRank(label) to link)
                 }
             }
         }
