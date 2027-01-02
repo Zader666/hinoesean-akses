@@ -9,6 +9,7 @@ import com.lagradost.cloudstream3.MainPageRequest
 import com.lagradost.cloudstream3.SearchResponse
 import com.lagradost.cloudstream3.ShowStatus
 import com.lagradost.cloudstream3.SubtitleFile
+import com.lagradost.cloudstream3.amap
 import com.lagradost.cloudstream3.TvType
 import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.extractors.Filesim
@@ -23,10 +24,20 @@ import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.loadExtractor
 import com.lagradost.cloudstream3.utils.newExtractorLink
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withTimeoutOrNull
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import java.net.URLEncoder
+import java.util.Collections
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Otakudesu - anime sub Indo, classic WordPress theme.
@@ -72,7 +83,11 @@ class OtakudesuProvider : MainAPI() {
         text.contains("tidak ditemukan", true) || text.contains("segera hadir", true)
 
     private suspend fun fetch(url: String): Document {
-        val res = app.get(url, headers = mapOf("User-Agent" to ua, "Referer" to "$mainUrl/"))
+        val res = app.get(
+            url,
+            headers = mapOf("User-Agent" to ua, "Referer" to "$mainUrl/"),
+            timeout = 15L,
+        )
         return Jsoup.parse(res.text, url)
     }
 
@@ -262,44 +277,120 @@ class OtakudesuProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit,
     ): Boolean {
-        val doc = fetch(data)
-        var found = false
-        val seen = mutableSetOf<String>()
-
-        for (iframe in doc.select("div.responsive-embed-stream iframe[src], iframe[src]")) {
-            val src = resolveUrl(iframe.attr("src"))
-            if (src.isBlank() || src.startsWith(mainUrl)) continue
-            if (!seen.add(src)) continue
-            found = emitLink(src, "$mainUrl/", Qualities.Unknown.value, subtitleCallback, callback) || found
-        }
-
-        found = loadMirrors(doc, data, seen, subtitleCallback, callback) || found
-
-        for (li in doc.select("div.download li")) {
-            val quality = Regex("(\\d{3,4})[pP]").find(li.select("strong").text())
-                ?.groupValues?.get(1)?.toIntOrNull() ?: Qualities.Unknown.value
-            for (anchor in li.select("a[href]")) {
-                val href = resolveUrl(anchor.attr("href"))
-                if (!href.startsWith("http") || href.contains("javascript", true)) continue
-                if (!seen.add(href)) continue
-                // Download anchors are often shortlinks; resolve the
-                // redirect first, then apply the captcha-host check.
-                var target = runCatching {
-                    app.get(href, headers = mapOf(
-                        "User-Agent" to ua, "Referer" to "$mainUrl/"
-                    )).url
-                }.getOrNull()?.takeIf { it.isNotBlank() } ?: href
-                if (target.startsWith(mainUrl) || isCaptchaHost(target)) continue
-                if (!seen.add(target) && target != href) continue
-                if (target.contains("acefile" + ".co")) {
-                    Regex("(?:/f/|/file/)(\\w+)").find(target)?.let {
-                        target = "https://acefile" + ".co/player/${it.groupValues[1]}"
-                    }
-                }
-                found = emitLink(target, "$mainUrl/", quality, subtitleCallback, callback) || found
+        val doc = runCatching { fetch(data) }.getOrNull() ?: return false
+        val seen = Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
+        val emittedCount = AtomicInteger(0)
+        // Emit as soon as a host resolves; dedupe by final URL.
+        val safeCallback: (ExtractorLink) -> Unit = { link ->
+            if (seen.add("link:" + link.url)) {
+                emittedCount.incrementAndGet()
+                runCatching { callback(link) }
             }
         }
-        return found
+
+        // Phase 1 (streaming): default iframe + mirrors, all hosts in
+        // parallel with per-host timeouts, capped overall so one dead
+        // host can never stall playback for minutes.
+        val iframeSrcs = doc
+            .select("div.responsive-embed-stream iframe[src], iframe[src]")
+            .map { resolveUrl(it.attr("src")) }
+            .filter { it.isNotBlank() && !it.startsWith(mainUrl) && !isCaptchaHost(it) }
+            .distinct()
+        withTimeoutOrNull(20_000L) {
+            coroutineScope {
+                val iframeJob = async {
+                    iframeSrcs.amap { src ->
+                        if (seen.add("src:$src")) {
+                            guard {
+                                emitLink(
+                                    src, "$mainUrl/", Qualities.Unknown.value,
+                                    subtitleCallback, safeCallback,
+                                )
+                            }
+                        }
+                    }
+                }
+                val mirrorJob = async {
+                    guard { loadMirrors(doc, data, seen, subtitleCallback, safeCallback) }
+                }
+                iframeJob.await()
+                mirrorJob.await()
+            }
+        }
+
+        // Phase 2 (download hosts) only as fallback: resolving every
+        // shortlink/file host on every episode was the main cause of
+        // the multi-minute loading. Skipped when streaming already
+        // produced at least two validated links.
+        if (emittedCount.get() < 2) {
+            val anchors = mutableListOf<Pair<String, Int>>()
+            for (li in doc.select("div.download li")) {
+                val quality = Regex("(\\d{3,4})[pP]")
+                    .find(li.select("strong").text())
+                    ?.groupValues?.get(1)?.toIntOrNull() ?: Qualities.Unknown.value
+                for (anchor in li.select("a[href]")) {
+                    val href = resolveUrl(anchor.attr("href"))
+                    if (!href.startsWith("http") ||
+                        href.contains("javascript", true)
+                    ) continue
+                    anchors.add(href to quality)
+                }
+            }
+            val tasks = anchors.distinctBy { it.first }
+                .sortedByDescending { it.second }
+                .take(24)
+            val gate = Semaphore(8)
+            withTimeoutOrNull(20_000L) {
+                tasks.amap { (href, quality) ->
+                    gate.withPermit {
+                        guard {
+                            resolveDownload(
+                                href, quality, seen, subtitleCallback, safeCallback,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        return emittedCount.get() > 0
+    }
+
+    /** Run one host task; a dead host must never crash loadLinks. */
+    private suspend fun guard(block: suspend () -> Unit) {
+        try {
+            block()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // Host failed; other parallel hosts still emit.
+        }
+    }
+
+    private suspend fun resolveDownload(
+        href: String,
+        quality: Int,
+        seen: MutableSet<String>,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit,
+    ) {
+        // Download anchors are often shortlinks; resolve the redirect
+        // first, then apply the captcha-host check. Captcha/safelink
+        // hosts are skipped, never bypassed.
+        var target = runCatching {
+            app.get(
+                href,
+                headers = mapOf("User-Agent" to ua, "Referer" to "$mainUrl/"),
+                timeout = 8L,
+            ).url
+        }.getOrNull()?.takeIf { it.isNotBlank() } ?: href
+        if (target.startsWith(mainUrl) || isCaptchaHost(target)) return
+        if (!seen.add("src:$target")) return
+        if (target.contains("acefile" + ".co")) {
+            Regex("(?:/f/|/file/)(\\w+)").find(target)?.let {
+                target = "https://acefile" + ".co/player/${it.groupValues[1]}"
+            }
+        }
+        emitLink(target, "$mainUrl/", quality, subtitleCallback, callback)
     }
 
     private suspend fun loadMirrors(
@@ -308,11 +399,11 @@ class OtakudesuProvider : MainAPI() {
         seen: MutableSet<String>,
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit,
-    ): Boolean {
+    ) {
         val mirrors = doc.select(
             "div.mirrorstream > ul > li a[data-content], div.mirrorstream a[data-content]"
         ).distinctBy { it.attr("data-content") }
-        if (mirrors.isEmpty()) return false
+        if (mirrors.isEmpty()) return
         // The nonce/embed actions live in the __x__nonce script; other
         // admin-ajax scripts on the page must not win.
         val scripts = doc.select("script").map { it.data() }.filter { it.isNotBlank() }
@@ -332,7 +423,7 @@ class OtakudesuProvider : MainAPI() {
                     .find(script)?.groupValues?.get(1)
             if (nonceAction != null && embedAction != null) break
         }
-        if (nonceAction == null || embedAction == null) return false
+        if (nonceAction == null || embedAction == null) return
 
         val ajaxUrl = "$mainUrl/wp-admin/admin-ajax.php"
         val headers = mapOf(
@@ -341,56 +432,92 @@ class OtakudesuProvider : MainAPI() {
             "X-Requested-With" to "XMLHttpRequest",
         )
         val nonceText = runCatching {
-            app.post(ajaxUrl, data = mapOf("action" to nonceAction), headers = headers).text
-        }.getOrNull() ?: return false
+            app.post(
+                ajaxUrl,
+                data = mapOf("action" to nonceAction),
+                headers = headers,
+                timeout = 10L,
+            ).text
+        }.getOrNull() ?: return
         val nonce = Regex(""""data"\s*:\s*"([^"]+)"""").find(nonceText)
             ?.groupValues?.get(1)
             ?: nonceText.trim().takeIf { it.length in 8..64 && !it.contains("<") }
-            ?: return false
+            ?: return
 
-        var found = false
-        for (anchor in mirrors) {
+        data class MirrorTask(val id: String, val i: String, val q: String, val quality: Int)
+
+        val tasks = mirrors.mapNotNull { anchor ->
             val label = anchor.text().trim()
-            if (label.contains("mega", true) || isCaptchaHost(label)) continue
+            if (label.contains("mega", true) || isCaptchaHost(label)) {
+                return@mapNotNull null
+            }
             val decoded = runCatching {
                 String(Base64.decode(anchor.attr("data-content"), Base64.DEFAULT), Charsets.UTF_8)
-            }.getOrNull() ?: continue
+            }.getOrNull() ?: return@mapNotNull null
             val id = Regex(""""id"\s*:\s*"?(\d+)"?""").find(decoded)?.groupValues?.get(1)
-                ?: continue
+                ?: return@mapNotNull null
             val i = Regex(""""i"\s*:\s*"?(\d+)"?""").find(decoded)?.groupValues?.get(1)
-                ?: continue
+                ?: return@mapNotNull null
             val q = Regex(""""q"\s*:\s*"?([^",}]+)"?""").find(decoded)
-                ?.groupValues?.get(1)?.trim() ?: continue
+                ?.groupValues?.get(1)?.trim() ?: return@mapNotNull null
             val quality = Regex("(\\d{3,4})").find(q)?.groupValues?.get(1)?.toIntOrNull()
                 ?: Qualities.Unknown.value
-            val embedText = runCatching {
-                app.post(
-                    ajaxUrl,
-                    data = mapOf(
-                        "id" to id, "i" to i, "q" to q,
-                        "nonce" to nonce, "action" to embedAction,
-                    ),
-                    headers = headers,
-                ).text
-            }.getOrNull() ?: continue
-            val encoded = Regex(""""data"\s*:\s*"([^"]+)"""").find(embedText)
-                ?.groupValues?.get(1)
-            val embedHtml = encoded?.let {
-                runCatching {
-                    String(Base64.decode(it, Base64.DEFAULT), Charsets.UTF_8)
-                }.getOrNull()
-            } ?: embedText
-            val src = Jsoup.parse(embedHtml).select("iframe").firstOrNull()
-                ?.let { resolveUrl(it.attr("data-src").ifEmpty { it.attr("src") }) }
-                ?.takeIf { it.startsWith("http") }
-                ?: Regex("""(?i)(?:src|file)["']?\s*[:=]\s*["'](https?://[^"']+)""")
-                    .find(embedHtml.replace("\\/", "/"))
-                    ?.groupValues?.get(1)?.let { resolveUrl(it) }
-                ?: continue
-            if (src.isBlank() || src.startsWith(mainUrl) || !seen.add(src)) continue
-            found = emitLink(src, "$mainUrl/", quality, subtitleCallback, callback) || found
+            MirrorTask(id, i, q, quality)
+        }.sortedByDescending { it.quality }.take(16)
+
+        // Resolve every mirror concurrently (bounded), emit each link
+        // the moment its host answers instead of serially awaiting
+        // dead hosts one by one.
+        val gate = Semaphore(6)
+        tasks.amap { task ->
+            gate.withPermit {
+                guard {
+                    val embedText = runCatching {
+                        app.post(
+                            ajaxUrl,
+                            data = mapOf(
+                                "id" to task.id, "i" to task.i, "q" to task.q,
+                                "nonce" to nonce, "action" to embedAction,
+                            ),
+                            headers = headers,
+                            timeout = 8L,
+                        ).text
+                    }.getOrNull() ?: return@guard
+                    val encoded = Regex(""""data"\s*:\s*"([^"]+)"""").find(embedText)
+                        ?.groupValues?.get(1)
+                    val embedHtml = encoded?.let {
+                        runCatching {
+                            String(Base64.decode(it, Base64.DEFAULT), Charsets.UTF_8)
+                        }.getOrNull()
+                    } ?: embedText
+                    val src = Jsoup.parse(embedHtml).select("iframe").firstOrNull()
+                        ?.let { resolveUrl(it.attr("data-src").ifEmpty { it.attr("src") }) }
+                        ?.takeIf { it.startsWith("http") }
+                        ?: Regex("""(?i)(?:src|file)["']?\s*[:=]\s*["'](https?://[^"']+)""")
+                            .find(embedHtml.replace("\\/", "/"))
+                            ?.groupValues?.get(1)?.let { resolveUrl(it) }
+                        ?: return@guard
+                    if (src.isBlank() || src.startsWith(mainUrl) ||
+                        isCaptchaHost(src) || !seen.add("src:$src")
+                    ) return@guard
+                    emitLink(src, "$mainUrl/", task.quality, subtitleCallback, callback)
+                }
+            }
         }
-        return found
+    }
+
+    /**
+     * Cheap liveness check: drop links that are clearly dead
+     * (403/404/etc. — these surface in the player as
+     * ERROR_CODE_IO_BAD_HTTP_STATUS). Inconclusive results (timeout,
+     * 405, 5xx) keep the link.
+     */
+    private suspend fun isAlive(url: String, headers: Map<String, String>): Boolean {
+        val merged = headers + ("User-Agent" to (headers["User-Agent"] ?: ua))
+        val code = runCatching {
+            app.head(url, headers = merged, timeout = 5L).code
+        }.getOrNull() ?: return true
+        return code !in setOf(400, 401, 403, 404, 410, 451)
     }
 
     private suspend fun emitLink(
@@ -402,11 +529,14 @@ class OtakudesuProvider : MainAPI() {
     ): Boolean {
         if (isCaptchaHost(url)) return false
         Regex("pixeldrain" + "\\.com/(?:u|api/file)/([A-Za-z0-9]+)").find(url)?.let { match ->
+            val direct = "https://pixeldrain" +
+                ".com/api/file/${match.groupValues[1]}?download"
+            if (!isAlive(direct, mapOf("User-Agent" to ua))) return false
             callback(
                 newExtractorLink(
                     source = name,
                     name = "PixelDrain",
-                    url = "https://pixeldrain" + ".com/api/file/${match.groupValues[1]}?download",
+                    url = direct,
                     type = ExtractorLinkType.VIDEO,
                 ) {
                     this.quality = quality
@@ -418,6 +548,11 @@ class OtakudesuProvider : MainAPI() {
         if (url.contains(".mp4", true) || url.contains(".mkv", true) ||
             url.contains(".m3u8", true)
         ) {
+            if (!isAlive(
+                    url,
+                    mapOf("User-Agent" to ua, "Referer" to referer),
+                )
+            ) return false
             callback(
                 newExtractorLink(
                     source = name,
@@ -436,24 +571,40 @@ class OtakudesuProvider : MainAPI() {
             )
             return true
         }
-        val collected = mutableListOf<ExtractorLink>()
-        loadExtractor(url, referer, subtitleCallback) { link -> collected.add(link) }
-        for (link in collected) {
-            callback(
-                newExtractorLink(link.source, link.name, link.url, link.type) {
-                    this.referer = link.referer
-                    this.quality = if (quality != Qualities.Unknown.value) {
-                        quality
-                    } else {
-                        link.quality
-                    }
-                    this.headers = link.headers
-                    this.extractorData = link.extractorData
+        val collected = Collections.synchronizedList(mutableListOf<ExtractorLink>())
+        withTimeoutOrNull(10_000L) {
+            try {
+                loadExtractor(url, referer, subtitleCallback) { link ->
+                    collected.add(link)
                 }
-            )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // Extractor failed; fall through with whatever it gave.
+            }
         }
-        val emitted = collected.isNotEmpty()
-        return emitted
+        val emitted = AtomicBoolean(false)
+        collected.toList().amap { link ->
+            val checkHeaders = link.headers +
+                (link.referer?.takeIf { it.isNotBlank() }
+                    ?.let { mapOf("Referer" to it) } ?: emptyMap())
+            if (isAlive(link.url, checkHeaders)) {
+                emitted.set(true)
+                callback(
+                    newExtractorLink(link.source, link.name, link.url, link.type) {
+                        this.referer = link.referer
+                        this.quality = if (quality != Qualities.Unknown.value) {
+                            quality
+                        } else {
+                            link.quality
+                        }
+                        this.headers = link.headers
+                        this.extractorData = link.extractorData
+                    }
+                )
+            }
+        }
+        return emitted.get()
     }
 }
 
