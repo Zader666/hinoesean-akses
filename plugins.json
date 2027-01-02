@@ -23,10 +23,10 @@
     },
     {
         "iconUrl": "https://anisail.com/favicon.ico",
-        "fileHash": "sha256-3d84a77c6aa1ef41d54ba3bc4965178dc5329b2ef97ec13be9edcece87d3e8c0",
+        "fileHash": "sha256-a452310f2da4b43e819f6c5f1b89878422c8420f47e8cdfadcdd53982c3781bf",
         "apiVersion": 1,
         "repositoryUrl": "https://github.com/Zader666/hinoesean-akses",
-        "fileSize": 56127,
+        "fileSize": 55793,
         "status": 1,
         "language": "id",
         "authors": [
@@ -37,7 +37,7 @@
             "AnimeMovie",
             "OVA"
         ],
-        "version": 3,
+        "version": 4,
         "internalName": "Anisail",
         "description": "Anisail - Nonton Anime Sub Indo",
         "url": "https://raw.githubusercontent.com/Zader666/hinoesean-akses/builds/Anisail.cs3",
