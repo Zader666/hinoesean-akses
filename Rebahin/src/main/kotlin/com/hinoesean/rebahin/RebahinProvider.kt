@@ -870,7 +870,7 @@ class RebahinProvider : MainAPI() {
         }
 
         var found = false
-        fun emitFile(rawUrl: String, qualityText: String) {
+        suspend fun emitFile(rawUrl: String, qualityText: String) {
             val fileUrl = resolveAgainst(origin, rawUrl.trim())
             if (!fileUrl.startsWith("http")) return
             if (!fileUrl.contains(".m3u8", true) && !fileUrl.contains(".mp4", true)) return
@@ -893,7 +893,7 @@ class RebahinProvider : MainAPI() {
             )
             found = true
         }
-        fun scan(obj: JSONObject?) {
+        suspend fun scan(obj: JSONObject?) {
             if (obj == null) return
             for (key in listOf("stream", "file", "url", "src", "hls", "mp4")) {
                 obj.optString(key).takeIf { it.isNotBlank() }
