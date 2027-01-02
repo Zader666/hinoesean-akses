@@ -44,10 +44,10 @@
     },
     {
         "iconUrl": "https://tv14.lk21official.cc/favicon.ico",
-        "fileHash": "sha256-4e51f5acef8494e525ac7d430bb31952a5e282ba7155018292b7a056617ac93a",
+        "fileHash": "sha256-8c240938d65bf80310a41100ceafd8f6bca37fc2ae164fc146eaa3dff2f7379b",
         "apiVersion": 1,
         "repositoryUrl": "https://github.com/Zader666/hinoesean-akses",
-        "fileSize": 25909,
+        "fileSize": 49475,
         "status": 1,
         "language": "id",
         "authors": [
@@ -58,7 +58,7 @@
             "TvSeries",
             "AsianDrama"
         ],
-        "version": 1,
+        "version": 2,
         "internalName": "Lk21",
         "description": "LK21 - Film & Series Sub Indo",
         "url": "https://raw.githubusercontent.com/Zader666/hinoesean-akses/builds/Lk21.cs3",
@@ -89,10 +89,10 @@
     },
     {
         "iconUrl": "https://s13.nontonanimeid.boats/favicon.ico",
-        "fileHash": "sha256-4c0b94b2f4788a280e1742840a341943d60979b7775e3b9c312028ada185d9c5",
+        "fileHash": "sha256-2bcc95fbe007a890cd49478cc0d051ca840774779f8982d6bb62f5e8b460f1ae",
         "apiVersion": 1,
         "repositoryUrl": "https://github.com/Zader666/hinoesean-akses",
-        "fileSize": 26899,
+        "fileSize": 33363,
         "status": 1,
         "language": "id",
         "authors": [
@@ -103,7 +103,7 @@
             "AnimeMovie",
             "OVA"
         ],
-        "version": 1,
+        "version": 2,
         "internalName": "NontonAnimeID",
         "description": "NontonAnimeID - Anime Sub Indo",
         "url": "https://raw.githubusercontent.com/Zader666/hinoesean-akses/builds/NontonAnimeID.cs3",
@@ -111,10 +111,10 @@
     },
     {
         "iconUrl": "https://otakudesu.host/favicon.ico",
-        "fileHash": "sha256-e1a5e6194b56542496062d956620bce0d8382456875b120363016204721fd68f",
+        "fileHash": "sha256-f061a8fa74aa85cf01023dddc8a9b0d5298a797aa81885d58f6c5329cd962a4f",
         "apiVersion": 1,
         "repositoryUrl": "https://github.com/Zader666/hinoesean-akses",
-        "fileSize": 27334,
+        "fileSize": 32816,
         "status": 1,
         "language": "id",
         "authors": [
@@ -125,7 +125,7 @@
             "AnimeMovie",
             "OVA"
         ],
-        "version": 1,
+        "version": 2,
         "internalName": "Otakudesu",
         "description": "Otakudesu - Anime Sub Indo",
         "url": "https://raw.githubusercontent.com/Zader666/hinoesean-akses/builds/Otakudesu.cs3",
@@ -133,10 +133,10 @@
     },
     {
         "iconUrl": "https://rebahinxxi3.website/favicon.ico",
-        "fileHash": "sha256-be77945fe770d52090c34d13eb8ffd9e83f7c91985dd7f9e121cdfdae2542b9d",
+        "fileHash": "sha256-62dcb08ac5d5e090d753c093b539305c4003ae59ea7c068f8599d91cc0b1c011",
         "apiVersion": 1,
         "repositoryUrl": "https://github.com/Zader666/hinoesean-akses",
-        "fileSize": 25376,
+        "fileSize": 43124,
         "status": 1,
         "language": "id",
         "authors": [
@@ -147,7 +147,7 @@
             "TvSeries",
             "AsianDrama"
         ],
-        "version": 1,
+        "version": 2,
         "internalName": "Rebahin",
         "description": "Rebahin - Film & Series Sub Indo",
         "url": "https://raw.githubusercontent.com/Zader666/hinoesean-akses/builds/Rebahin.cs3",
