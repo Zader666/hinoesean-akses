@@ -45,10 +45,10 @@
     },
     {
         "iconUrl": "https://kuronime.space/uploads/1794869585380-6bd541f37ca5.webp",
-        "fileHash": "sha256-d0eaa396f354dc1b000ae6ad5e9217d8826c5fd3108e89ca5403085e420b07b6",
+        "fileHash": "sha256-708f59a49da152da486193762b3b6ff30ed9839326dc4e633a349615fb26fe4a",
         "apiVersion": 1,
         "repositoryUrl": "https://github.com/Zader666/hinoesean-akses",
-        "fileSize": 47917,
+        "fileSize": 60725,
         "status": 1,
         "language": "id",
         "authors": [
@@ -59,7 +59,7 @@
             "AnimeMovie",
             "OVA"
         ],
-        "version": 1,
+        "version": 2,
         "internalName": "Kuronime",
         "description": "Kuronime - Nonton Anime & Donghua Sub Indo",
         "url": "https://raw.githubusercontent.com/Zader666/hinoesean-akses/builds/Kuronime.cs3",
