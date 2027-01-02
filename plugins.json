@@ -44,28 +44,6 @@
         "name": "Anisail"
     },
     {
-        "iconUrl": "https://anoboy.be/favicon.ico",
-        "fileHash": "sha256-8f84a948701d166496d17238f9640c205582e645b748b1fc1be2fbbff9e9310f",
-        "apiVersion": 1,
-        "repositoryUrl": "https://github.com/Zader666/hinoesean-akses",
-        "fileSize": 71403,
-        "status": 1,
-        "language": "id",
-        "authors": [
-            "HinoeSean"
-        ],
-        "tvTypes": [
-            "Anime",
-            "AnimeMovie",
-            "OVA"
-        ],
-        "version": 4,
-        "internalName": "Anoboy",
-        "description": "Anoboy - Nonton Anime Sub Indo",
-        "url": "https://raw.githubusercontent.com/Zader666/hinoesean-akses/builds/Anoboy.cs3",
-        "name": "Anoboy"
-    },
-    {
         "iconUrl": "https://kusonime.cc/favicon.ico",
         "fileHash": "sha256-a720e9663f24ecdd33a08314a6675545d3c0d47b3636e428d754af40fcb202a7",
         "apiVersion": 1,
