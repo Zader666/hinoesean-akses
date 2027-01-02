@@ -88,29 +88,6 @@
         "name": "Lk21"
     },
     {
-        "iconUrl": "https://h5-static.aoneroom.com/oneroomStatic/public/pwa/pwa1-512x512.png",
-        "fileHash": "sha256-4fd1a1077cae5e6ba7bf3bbb05e5cd95801ff1bc437c9ae2ca8bdd11db04098f",
-        "apiVersion": 1,
-        "repositoryUrl": "https://github.com/Zader666/hinoesean-akses",
-        "fileSize": 94253,
-        "status": 1,
-        "language": "en",
-        "authors": [
-            "HinoeSean"
-        ],
-        "tvTypes": [
-            "Movie",
-            "TvSeries",
-            "Anime",
-            "AsianDrama"
-        ],
-        "version": 14,
-        "internalName": "MovieBox",
-        "description": "MovieBox - Film, Series, Anime, dan Drama Asia (filter dewasa/Midnight)",
-        "url": "https://raw.githubusercontent.com/Zader666/hinoesean-akses/builds/MovieBox.cs3",
-        "name": "MovieBox"
-    },
-    {
         "iconUrl": "https://oploverz.xin/favicon.png",
         "fileHash": "sha256-d072dcd0b97e385613cb8858a528ac4c27aa330fa2cb49c2fa36e676f7b5137a",
         "apiVersion": 1,
