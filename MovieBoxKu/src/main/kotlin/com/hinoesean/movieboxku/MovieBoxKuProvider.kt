@@ -207,10 +207,13 @@ class MovieBoxKuProvider : MainAPI() {
         return TvType.TvSeries
     }
 
+    /** Musik di moviebox26 = subjectType 6 (terverifikasi API); disembunyikan. */
+    private fun Subject.isMusic(): Boolean = subjectType == 6
+
     private fun Subject.toCard(): SearchResponse? {
         val cleanTitle = title?.trim().orEmpty()
         val path = detailPath?.trim().orEmpty()
-        if (cleanTitle.isEmpty() || path.isEmpty() || isBlocked()) return null
+        if (cleanTitle.isEmpty() || path.isEmpty() || isBlocked() || isMusic()) return null
         val href = "$mainUrl/play/$path"
         val type = tvType()
         val year = releaseDate?.take(4)?.toIntOrNull()
@@ -331,7 +334,7 @@ class MovieBoxKuProvider : MainAPI() {
         val detail = tryParseJson<Envelope<DetailData>>(res.text)?.data ?: return null
         if (detail.isForbid == true) return null
         val subject = detail.subject ?: return null
-        if (subject.isBlocked()) return null
+        if (subject.isBlocked() || subject.isMusic()) return null
         val subjectId = subject.subjectId?.takeIf { it.isNotBlank() } ?: return null
         val title = subject.title?.takeIf { it.isNotBlank() } ?: return null
         val poster = subject.cover?.url
