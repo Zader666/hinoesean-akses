@@ -103,6 +103,7 @@ class KuronimeProvider : MainAPI() {
         val type = if (title.contains(" Movie", true)) TvType.AnimeMovie else TvType.Anime
         return newAnimeSearchResponse(title, href, type) {
             posterUrl = posterOf(anchor)
+            posterHeaders = mapOf("User-Agent" to ua)
         }
     }
 
@@ -185,6 +186,7 @@ class KuronimeProvider : MainAPI() {
             results.add(
                 newAnimeSearchResponse(title, href, type) {
                     posterUrl = posterUrl(item.optString("poster").takeIf { it.isNotBlank() })
+                    posterHeaders = mapOf("User-Agent" to ua)
                 }
             )
         }
@@ -246,12 +248,14 @@ class KuronimeProvider : MainAPI() {
                 episodes.firstOrNull()?.data ?: url,
             ) {
                 posterUrl = poster
+                posterHeaders = mapOf("User-Agent" to ua)
                 this.plot = plot
                 this.tags = tags
             }
         } else {
             newTvSeriesLoadResponse(title, url, TvType.Anime, episodes) {
                 posterUrl = poster
+                posterHeaders = mapOf("User-Agent" to ua)
                 this.plot = plot
                 this.tags = tags
                 showStatus = status
@@ -269,7 +273,12 @@ class KuronimeProvider : MainAPI() {
             fetchText(data, timeoutSec = 12L)
         } catch (e: Exception) {
             if (e is CancellationException) throw e
-            return false
+            try {
+                fetchText(data, timeoutSec = 15L)
+            } catch (e2: Exception) {
+                if (e2 is CancellationException) throw e2
+                return false
+            }
         }
         val mirrors = mutableListOf<Mirror>()
 
@@ -290,10 +299,24 @@ class KuronimeProvider : MainAPI() {
             }
         // JSON-LD embedUrl fallback for the first server.
         Regex("\"embedUrl\"\\s*:\\s*\"(https?://[^\"]+)\"")
-            .find(unescaped)?.groupValues?.get(1)?.let { embed ->
-                mirrors.add(Mirror(embed, name, Qualities.Unknown.value))
+            .findAll(unescaped).forEach { match ->
+                mirrors.add(Mirror(match.groupValues[1], name, Qualities.Unknown.value))
             }
 
+        Regex("https" + "?://[^\\s\"'<>\\\\]+").findAll(unescaped).forEach { match ->
+            val url = match.value.trimEnd('"', ',', ']', ')')
+            if (listOf(
+                    "blogger.com/video.g", "vkspeed.com", "xtwap", "pixeldrain.com",
+                    "gofile.io/d/", "acefile.co", "buzzheavier.com", "mirrored.to",
+                    "mediafire.com", "krakenfiles.com",
+                ).any { url.contains(it, true) } ||
+                listOf(".mp4", ".mkv", ".m3u8").any {
+                    url.substringBefore("?").endsWith(it, true)
+                }
+            ) {
+                mirrors.add(Mirror(url, name, Qualities.Unknown.value))
+            }
+        }
         // Download grid: quality in anchor text ("480p — buzz" etc.).
         val doc = Jsoup.parse(text, data)
         for (anchor in doc.select("a[href]")) {
@@ -302,7 +325,13 @@ class KuronimeProvider : MainAPI() {
             val host = listOf(
                 "pixeldrain.com", "gofile.io", "acefile.co",
                 "buzzheavier.com", "mirrored.to", "mediafire.com",
-            ).firstOrNull { href.contains(it, true) } ?: continue
+                "blogger.com", "vkspeed.com", "xtwap", "krakenfiles.com",
+            ).firstOrNull { href.contains(it, true) }
+                ?: if (Regex("(360|480|720|1080)p").containsMatchIn(anchor.text()) ||
+                    listOf(".mp4", ".mkv", ".m3u8").any {
+                        href.substringBefore("?").endsWith(it, true)
+                    }
+                ) "mirror" else continue
             val label = anchor.text().trim()
             val quality = getQualityFromName(label)
             val server = label.substringAfter("—").trim()
@@ -346,22 +375,37 @@ class KuronimeProvider : MainAPI() {
         else -> "$mainUrl/$raw"
     }
 
-    /** Next.js image proxy /_next/image?url=<encoded original> -> original. */
+    /**
+     * Next.js image proxy /_next/image?url=<encoded original> -> original,
+     * EXCEPT donghua posters whose original is an internal relay host
+     * (themesia-api:8080, unreachable from the phone; verified 2027-01-02:
+     * proxy URL returns 200 image/jpeg, unwrapped host does not resolve).
+     * Those keep the proxy URL; a bare internal URL gets wrapped in it.
+     */
     private fun posterUrl(raw: String?): String? {
         if (raw.isNullOrBlank()) return null
-        val decoded = if (raw.contains("/_next/image")) {
+        fun isInternal(url: String): Boolean {
+            val host = url.substringAfter("://").substringBefore("/")
+                .substringBefore(":")
+            return host.isNotEmpty() && !host.contains(".")
+        }
+        if (raw.contains("/_next/image")) {
             val param = raw.substringAfter("url=", "").substringBefore("&")
-            try {
+            val decoded = try {
                 URLDecoder.decode(param, "UTF-8")
             } catch (e: Exception) {
                 param
             }
-        } else {
-            raw
+            if (isInternal(decoded)) return resolveUrl(raw)
+            return resolveUrl(decoded).takeIf { it.startsWith("http") }
         }
-        val resolved = resolveUrl(decoded)
-        return resolved.takeIf { it.startsWith("http") }
+        if (isInternal(raw)) {
+            val encoded = URLEncoder.encode(raw, "UTF-8")
+            return "$mainUrl/_next/image?url=$encoded&w=828&q=75"
+        }
+        return resolveUrl(raw).takeIf { it.startsWith("http") }
     }
+
 
     private fun posterOf(scope: Element): String? =
         scope.select("img").firstNotNullOfOrNull { img ->
@@ -387,6 +431,25 @@ class KuronimeProvider : MainAPI() {
         private val seen: MutableSet<String> =
             Collections.synchronizedSet(mutableSetOf<String>())
         private val lock = Any()
+        val fallbacks: MutableList<ExtractorLink> =
+            Collections.synchronizedList(mutableListOf<ExtractorLink>())
+
+        fun addFallback(link: ExtractorLink) {
+            synchronized(fallbacks) {
+                if (fallbacks.none { it.url == link.url } && fallbacks.size < 12) {
+                    fallbacks.add(link)
+                }
+            }
+        }
+
+        fun emitFallbacks(callback: (ExtractorLink) -> Unit): Int {
+            val list = synchronized(fallbacks) { fallbacks.toList() }
+            var count = 0
+            for (link in list.take(6)) {
+                if (tryEmit(link, callback)) count++
+            }
+            return count
+        }
 
         fun tryEmit(link: ExtractorLink, callback: (ExtractorLink) -> Unit): Boolean {
             synchronized(lock) {
@@ -451,7 +514,12 @@ class KuronimeProvider : MainAPI() {
             link.referer,
             link.type == ExtractorLinkType.M3U8 || link.url.contains(".m3u8", true),
         )
-        return alive && state.tryEmit(link, callback)
+        return if (alive) {
+            state.tryEmit(link, callback)
+        } else {
+            state.addFallback(link)
+            false
+        }
     }
 
     private fun isSafelink(url: String): Boolean =
@@ -484,21 +552,23 @@ class KuronimeProvider : MainAPI() {
                 .distinctBy { it.iframe }
             if (unique.isEmpty()) return false
             fun priority(iframe: String): Int = when {
-                iframe.contains("pixeldrain.com") || iframe.contains("gofile.io") -> 0
-                iframe.contains(".mp4", true) || iframe.contains(".m3u8", true) -> 0
-                iframe.contains("blogger.com") || iframe.contains("/player") -> 1
+                iframe.contains("blogger.com") || iframe.contains("pixeldrain.com") -> 0
+                iframe.contains(".mp4", true) || iframe.contains(".m3u8", true) -> 1
+                iframe.contains("gofile.io") -> 1
+                iframe.contains("/player") || iframe.contains("xtwap") -> 2
                 iframe.contains("acefile") || iframe.contains("buzzheavier") ||
-                    iframe.contains("mirrored.to") || iframe.contains("mediafire") -> 3
-                else -> 2
+                    iframe.contains("mirrored.to") || iframe.contains("mediafire") ||
+                    iframe.contains("krakenfiles") -> 4
+                else -> 3
             }
             val ordered = unique.sortedBy { priority(it.iframe) }
             val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-            val semaphore = Semaphore(8)
+            val semaphore = Semaphore(10)
             val jobs = ordered.map { mirror ->
                 scope.launch {
                     try {
                         semaphore.withPermit {
-                            withTimeoutOrNull(14_000) {
+                            withTimeoutOrNull(28_000) {
                                 emitEmbed(
                                     mirror.iframe, pageUrl, mirror.server,
                                     mirror.quality, state, safeSubtitles, callback,
@@ -510,12 +580,21 @@ class KuronimeProvider : MainAPI() {
                     }
                 }
             }
-            val deadline = System.currentTimeMillis() + 30_000
+            val startedAt = System.currentTimeMillis()
+            val deadline = startedAt + 45_000
             while (jobs.any { it.isActive } && System.currentTimeMillis() < deadline) {
+                val now = System.currentTimeMillis()
                 val first = state.firstAt.get()
-                if (first > 0L && System.currentTimeMillis() - first > 5_000) break
+                if (first > 0L && now - first > 4_000) break
+                if (first == 0L && now - startedAt > 20_000 &&
+                    state.fallbacks.isNotEmpty()
+                ) {
+                    state.emitFallbacks(callback)
+                    break
+                }
                 delay(150)
             }
+            if (state.emitted.get() == 0) state.emitFallbacks(callback)
             state.closed.set(true)
             jobs.forEach { it.cancel() }
             state.emitted.get() > 0
@@ -534,9 +613,15 @@ class KuronimeProvider : MainAPI() {
         state: EmitState,
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit,
+        depth: Int = 0,
     ): Boolean {
+        if (depth > 2) return false
         return try {
             when {
+                iframe.contains("blogger.com/video.g") ->
+                    emitBlogger(iframe, pageUrl, server, quality, state, callback) ||
+                        loadExtractorSafe(iframe, pageUrl, server, quality, state, subtitleCallback, callback)
+
                 iframe.contains("gofile.io/d/") ->
                     emitGoFile(iframe, state, callback) ||
                         loadExtractorSafe(iframe, pageUrl, server, quality, state, subtitleCallback, callback)
@@ -557,6 +642,29 @@ class KuronimeProvider : MainAPI() {
                         state, callback,
                     )
                 }
+
+                iframe.contains("acefile.co") -> {
+                    val id = Regex("acefile\\.co/(?:f|file|player)/(\\w+)")
+                        .find(iframe)?.groupValues?.get(1)
+                    val targets = listOfNotNull(
+                        id?.let { "https://acefile.co/player/$it" },
+                        iframe,
+                    ).distinct()
+                    var any = false
+                    for (target in targets) {
+                        any = loadExtractorSafe(
+                            target, pageUrl, server, quality, state, subtitleCallback, callback,
+                        ) || extractPageStreams(
+                            target, pageUrl, server, quality, state, callback,
+                        ) || any
+                        if (any) break
+                    }
+                    any
+                }
+
+                iframe.contains("mirrored.to/files/") ->
+                    extractPageStreams(iframe, pageUrl, server, quality, state, callback) ||
+                        loadExtractorSafe(iframe, pageUrl, server, quality, state, subtitleCallback, callback)
 
                 isDirectFile(iframe) -> emitValidated(
                     newExtractorLink(
@@ -584,7 +692,10 @@ class KuronimeProvider : MainAPI() {
                         true
                     } else {
                         // Same-site / generic player page: scrape stream URLs.
-                        extractPageStreams(iframe, pageUrl, server, quality, state, callback)
+                        extractPageStreams(
+                            iframe, pageUrl, server, quality, state, callback,
+                            subtitleCallback, depth,
+                        )
                     }
                 }
             }
@@ -593,6 +704,68 @@ class KuronimeProvider : MainAPI() {
             false
         }
     }
+
+    /**
+     * Own Blogger extractor: video.g pages (www and draft hosts) embed
+     * googlevideo videoplayback URLs escaped as unicode equals/ampersand,
+     * itag 18=360p / 22=720p (verified from the VM 2027-01-02 on Bleach
+     * Kashin-tan and Wazamonogatari). Built-in extractor stays as backup.
+     */
+    private suspend fun emitBlogger(
+        iframe: String,
+        pageUrl: String,
+        server: String,
+        quality: Int,
+        state: EmitState,
+        callback: (ExtractorLink) -> Unit,
+    ): Boolean {
+        val text = try {
+            withTimeoutOrNull(10_000) { fetchText(iframe, referer = pageUrl, timeoutSec = 10L) }
+                ?: return false
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            return false
+        }
+        val unescaped = text
+            .replace("\\u003d", "=").replace("\\u0026", "&")
+            .replace("\\/", "/").replace("&quot;", "\"").replace("&amp;", "&")
+        val urls = Regex(
+            "https" + "?://[^\\s\"'<>\\\\]*googlevideo\\.com/videoplayback[^\\s\"'<>\\\\]*"
+        ).findAll(unescaped).map { it.value.trimEnd('"', ',', ']') }
+            .filter { it.contains("itag=") }
+            .distinct()
+            .sortedByDescending {
+                when (Regex("itag=(\\d+)").find(it)?.groupValues?.get(1)) {
+                    "22", "37", "59" -> 720
+                    "18", "34", "43" -> 360
+                    else -> 0
+                }
+            }.toList()
+        var any = false
+        for (streamUrl in urls.take(4)) {
+            val itagQuality = when (Regex("itag=(\\d+)").find(streamUrl)?.groupValues?.get(1)) {
+                "22", "37", "59" -> Qualities.P720.value
+                "18", "34", "43" -> Qualities.P360.value
+                else -> quality
+            }
+            val emitted = emitValidated(
+                newExtractorLink(
+                    source = name,
+                    name = "$server Blogger",
+                    url = streamUrl,
+                    type = ExtractorLinkType.VIDEO,
+                ) {
+                    referer = iframe
+                    this.quality = itagQuality
+                    headers = mapOf("User-Agent" to ua)
+                },
+                state, callback,
+            )
+            any = emitted || any
+        }
+        return any
+    }
+
 
     private fun isDirectFile(url: String): Boolean {
         val path = url.substringBefore("?").lowercase()
@@ -612,30 +785,48 @@ class KuronimeProvider : MainAPI() {
         quality: Int,
         state: EmitState,
         callback: (ExtractorLink) -> Unit,
+        subtitleCallback: ((SubtitleFile) -> Unit)? = null,
+        depth: Int = 0,
     ): Boolean {
         val text = try {
-            withTimeoutOrNull(8_000) { fetchText(url, referer = referer, timeoutSec = 8L) }
+            withTimeoutOrNull(10_000) { fetchText(url, referer = referer, timeoutSec = 10L) }
                 ?: return false
         } catch (e: Exception) {
             if (e is CancellationException) throw e
             return false
         }
+        val unescaped = text
+            .replace("\\u003d", "=").replace("\\u0026", "&")
+            .replace("\\/", "/").replace("&quot;", "\"").replace("&amp;", "&")
         val candidates = linkedSetOf<String>()
-        val template = text.substringAfter("= `", "").substringBefore("`;", "")
-        for (html in listOf(template, text)) {
+        val template = unescaped.substringAfter("= `", "").substringBefore("`;", "")
+        for (html in listOf(template, unescaped)) {
             if (html.isBlank()) continue
             Jsoup.parse(html).select("source[src], video[src]").forEach { el ->
                 el.attr("src").takeIf { it.isNotBlank() }?.let { candidates.add(it) }
             }
         }
         Regex("""(?:file|src|url)\s*[:=]\s*["']([^"']+)["']""")
-            .findAll(text).forEach { candidates.add(it.groupValues[1]) }
+            .findAll(unescaped).forEach { candidates.add(it.groupValues[1]) }
         Regex("""https?://[^\s"'<>\\]+\.(?:mp4|mkv|m3u8)(?:\?[^\s"'<>\\]*)?""")
-            .findAll(text.replace("\\/", "/"))
+            .findAll(unescaped)
             .forEach { candidates.add(it.value) }
+        Regex("https" + "?://[^\\s\"'<>\\\\]*googlevideo\\.com/videoplayback[^\\s\"'<>\\\\]*")
+            .findAll(unescaped).forEach { candidates.add(it.value.trimEnd('"', ',', ']')) }
+        Jsoup.parse(unescaped, url).select("a[href]").forEach { anchor ->
+            val href = anchor.absUrl("href").ifBlank { resolveUrl(anchor.attr("href")) }
+            if (href.startsWith("http") && !href.contains("mirrored.to") &&
+                listOf(
+                    "pixeldrain.com", "gofile.io", "mediafire.com", "acefile.co",
+                    "buzzheavier.com", "krakenfiles.com",
+                ).any { href.contains(it, true) }
+            ) {
+                candidates.add(href)
+            }
+        }
         val streams = candidates
             .map { resolveUrl(it.replace("\\/", "/").trim()) }
-            .filter { isDirectFile(it) }
+            .filter { isDirectFile(it) || it.contains("googlevideo.com/videoplayback") }
             .distinct()
             .sortedByDescending { it.contains(".m3u8", true) }
         var any = false
@@ -660,7 +851,38 @@ class KuronimeProvider : MainAPI() {
             any = emitted || any
             if (any) break
         }
-        return any
+        if (any) return true
+        if (subtitleCallback != null && depth < 2) {
+            val nested = candidates
+                .map { resolveUrl(it.trim()) }
+                .filter {
+                    it.startsWith("http") && it != url && !isSafelink(it) &&
+                        listOf(
+                            "pixeldrain.com", "gofile.io", "mediafire.com",
+                            "acefile.co", "blogger.com", "vkspeed.com",
+                            "krakenfiles.com", "buzzheavier.com",
+                        ).any { host -> it.contains(host, true) }
+                }.distinct().take(4)
+            for (nestedUrl in nested) {
+                if (emitEmbed(
+                        nestedUrl, url, server, quality, state, subtitleCallback,
+                        callback, depth + 1,
+                    )
+                ) return true
+            }
+            val frames = Jsoup.parse(unescaped, url).select("iframe[src]")
+                .map { resolveUrl(it.attr("src")) }
+                .filter { it.startsWith("http") && it != url && !isSafelink(it) }
+                .distinct().take(3)
+            for (frame in frames) {
+                if (emitEmbed(
+                        frame, url, server, quality, state, subtitleCallback,
+                        callback, depth + 1,
+                    )
+                ) return true
+            }
+        }
+        return false
     }
 
     /**
@@ -678,7 +900,7 @@ class KuronimeProvider : MainAPI() {
     ): Boolean {
         val collected = Collections.synchronizedList(mutableListOf<ExtractorLink>())
         try {
-            withTimeoutOrNull(9_000) {
+            withTimeoutOrNull(12_000) {
                 loadExtractor(url, referer, subtitleCallback) { link ->
                     collected.add(link)
                 }
@@ -688,7 +910,7 @@ class KuronimeProvider : MainAPI() {
         }
         val links = synchronized(collected) { collected.toList() }
             .distinctBy { it.url }
-            .take(8)
+            .take(12)
         if (links.isEmpty()) return false
         val results = coroutineScope {
             links.map { link ->
@@ -747,7 +969,7 @@ class KuronimeProvider : MainAPI() {
                     "Authorization" to "Bearer $token",
                     "X-Website-Token" to websiteToken,
                 ),
-                timeout = 10L,
+                timeout = 15L,
             ).text
             val children = JSONObject(text).optJSONObject("data")
                 ?.optJSONObject("children") ?: return false
